@@ -19,7 +19,7 @@ found, and what the README and the crate now say as a result.
 - Task text, in short: get the crate building and its tests and proofs passing from the README;
   then, in a separate crate with a path dependency on the clone, write a program that exercises
   what the docs claim, and report every place the contract of an `unsafe` call or of the token
-  left it unsure what it was allowed to do; then write up what the crate is. They also told it to
+  left it unsure what it might do; then write up what the crate is. They also told it to
   say whenever it guessed and to write down every question it would have asked a person.
 - Every cargo, Kani and Miri command ran under a 12 GiB memory cap.
 
@@ -43,7 +43,7 @@ Kani printed two warnings and still reported success: `use of an unstable featur
 (`#![feature(register_tool)]`), and `Found the following unsupported constructs: caller_location
 (1), foreign function (1)`, with the note that verification fails if either is reachable. It also
 printed 1,024 `aborting path on assume(false)` lines and `Unwinding loop` lines whose paths name a
-toolchain directory on the machine where Kani's standard library was built.
+toolchain directory on the machine that built Kani's standard library.
 
 ## Questions, from its write-up
 
@@ -71,7 +71,7 @@ toolchain directory on the machine where Kani's standard library was built.
 3. The README's three `test result: ok.` lines hold on a stable toolchain only. It now says so,
    and the Miri section gives the count under Miri.
 4. The `remove` harness unwrapped a pop with `expect`, and Kani prints a placeholder for that
-   message, so its falsification could not be matched by the message. The three harnesses that
+   message, so nothing could match its falsification by the message. The three harnesses that
    did so now use `let ... else` with a literal `panic!`, Kani prints `lost a node`, and the
    patch's opening lines say so. The falsification patches sit at the current line numbers.
 5. The README said Miri reports a token minted from a reborrow. That holds when the later reborrow
@@ -83,12 +83,12 @@ toolchain directory on the machine where Kani's standard library was built.
    still forbids it in this one. The crate's contract did not change.
 7. `Unqueued::new`'s second safety bullet, read literally, forbade minting a node again while the
    queue it had left was alive. It now says that once a pop, `remove` or `extract_if` hands the
-   token back and the caller drops it, the node may be minted again, as may a node stranded by a
-   dropped queue.
+   token back and the caller drops it, the caller may mint the node again, and likewise a node a
+   dropped queue stranded.
 8. The README and `Unqueued`'s rustdoc said the token is never `Send`, which read as a guarantee.
    Both now say it follows from `NonNull` alone and that a queued token crosses threads with a
    `Send` queue.
-9. `extract_if`'s rustdoc now says what a panicking filter leaves: the picked nodes are stranded,
+9. `extract_if`'s rustdoc now says what a panicking filter leaves: it strands the picked nodes,
    and the queue keeps every node not yet picked, in order, with its length right. It and `iter`'s
    rustdoc say the caller may reach a node's other fields through the yielded pointer, and that a
    reference to the node must end before the walk moves on.

@@ -517,11 +517,9 @@ impl<T: Node> Queue<T> {
     /// queue of their own. The nodes `filter` passes over stay, in their order.
     ///
     /// `filter` sees each node once, in queue order, as a pointer, so it can count as well as test.
-    /// Reading or writing the node's other fields through the pointer is the caller's `unsafe`; a
-    /// reference to the node must not outlive the call to `filter`, and replacing its `Link` breaks
-    /// rule 3. If `filter` panics, the nodes already picked are stranded, as a dropped queue
-    /// strands its own, and this queue keeps every node not yet picked, in order, with its length
-    /// right.
+    /// Through it the caller may reach the node's other fields (its `unsafe`) by a reference that
+    /// ends with the call, but never replace the `Link` (rule 3). A panic in `filter` strands the
+    /// nodes already picked; this queue keeps the rest, in order, with its length right.
     ///
     /// Unlike `Vec::extract_if`, which returns a lazy iterator borrowing the vector, this walks the
     /// whole queue at once and returns a `Queue`, so the caller holds no borrow of this one.
@@ -543,8 +541,7 @@ impl<T: Node> Queue<T> {
     /// // SAFETY: live boxed nodes on no queue, minted from their owning pointers, freed below.
     /// let mut bucket: Queue<Waiter> = waiters.iter().map(|&w| unsafe { Unqueued::new(w) }).collect();
     ///
-    /// // Wake at most two of the waiters under key 7, first parked first.
-    /// let mut left = 2;
+    /// let mut left = 2; // Wake at most two of the waiters under key 7, first parked first.
     /// // SAFETY: each pointer names one of the live boxed nodes, read between queue operations.
     /// let mut woken = bucket.extract_if(|w| left > 0 && unsafe { (*w.as_ptr()).key } == 7 && { left -= 1; true });
     /// assert!(woken.pop_front().is_some_and(|t| t == waiters[0]));

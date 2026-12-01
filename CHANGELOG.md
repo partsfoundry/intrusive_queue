@@ -17,8 +17,8 @@ sentence beside it.
 - `Queue<T>` is `Sync` when `T` is, as `LinkedList<T>` is.
 - The examples return errors with `?` instead of unwrapping.
 - The `T: Node` bound moves from the structs to the impl blocks that need it.
-- `Unqueued::new` says that a node whose token came back and was dropped may be minted again,
-  which its safety text had read as forbidding while the queue it left was alive. `Link` no
+- `Unqueued::new` says that once the caller drops a token a queue handed back, it may mint the
+  node again, which its safety text had read as forbidding while the queue it left was alive. `Link` no
   longer reads as allowing a shared reference to a queued node across a queue operation, which
   rule 3 forbids.
 
