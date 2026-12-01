@@ -71,9 +71,11 @@ pub unsafe trait Node: Sized {
 /// The queue link a [`Node`] carries: one pointer, to the node behind it, that only the queue
 /// reads or writes.
 ///
-/// Its field is private and sits in an `UnsafeCell`, so the queue may write it while the caller
-/// holds a shared reference elsewhere in the node, and no caller can write it by mistake. A node
-/// gets one from [`Link::new`] and otherwise leaves it alone. The link is one pointer wide.
+/// Its field is private and sits in an `UnsafeCell`, so a write to the link is not a write to the
+/// rest of the node, and no caller can write it by mistake. That is what would let a later release
+/// allow a shared reference to a queued node across a queue operation; this release does not, and
+/// rule 3 still forbids one (see [`Node`]). A node gets one from [`Link::new`] and otherwise
+/// leaves it alone. The link is one pointer wide.
 pub struct Link<T> {
     next: UnsafeCell<Option<NonNull<T>>>,
 }
@@ -140,6 +142,10 @@ unsafe fn write_link<T: Node>(node: NonNull<T>, next: Option<NonNull<T>>) {
 /// back, so a node cannot be on two queues without `unsafe`. `#[repr(transparent)]` over its
 /// [`NonNull`], so `Option<Unqueued<T>>` is one pointer wide. It cannot carry lifetime (rule 2),
 /// which [`Unqueued::new`] discharges once. A dropped token strands its node.
+///
+/// It is not `Send`, but only because [`NonNull`] is not; that is no guarantee. A token pushed
+/// onto a [`Queue`] crosses threads with the queue whenever `Queue<T>` is `Send`, that is, when
+/// `T` is.
 #[repr(transparent)]
 #[must_use = "a dropped token strands its node: nothing can queue it again without minting another"]
 pub struct Unqueued<T>(NonNull<T>);
@@ -151,8 +157,11 @@ impl<T> Unqueued<T> {
     ///
     /// - `node` is valid to read and write, and stays valid for as long as this token, or any
     ///   queue it is pushed onto, can still reach it (rule 2).
-    /// - `node` is on no queue, and no other `Unqueued` for it exists or will be minted while this
-    ///   one, or the queue that consumes it, is alive (rule 1: this is what makes the token unique).
+    /// - `node` is on no queue, and no other `Unqueued` for it exists. None may be minted while
+    ///   this token exists or while a queue holds `node` through it (rule 1: this is what makes the
+    ///   token unique). Once a pop, [`Queue::remove`] or [`Queue::extract_if`] hands the token back
+    ///   and the caller drops it, `node` is on no queue and may be minted again, whether or not the
+    ///   queue it left is still alive. So may a node stranded by a dropped queue.
     /// - While a queue holds `node`, nothing but the queue writes its link, and no reference to
     ///   `node` is live across a queue operation (rule 3).
     /// - `node` is derived from the pointer that every later access to the node is derived from:
@@ -508,8 +517,9 @@ impl<T: Node> Queue<T> {
     /// queue of their own. The nodes `filter` passes over stay, in their order.
     ///
     /// `filter` sees each node once, in queue order, as a pointer, so it can count as well as test.
-    /// Reading the node is the caller's `unsafe`; replacing its `Link` breaks rule 3. If
-    /// `filter` panics, the nodes already picked are stranded, as a dropped queue strands its own.
+    /// Through it the caller may reach the node's other fields (its `unsafe`) by a reference that
+    /// ends with the call, but never replace the `Link` (rule 3). A panic in `filter` strands the
+    /// nodes already picked; this queue keeps the rest, in order, with its length right.
     ///
     /// Unlike `Vec::extract_if`, which returns a lazy iterator borrowing the vector, this walks the
     /// whole queue at once and returns a `Queue`, so the caller holds no borrow of this one.
@@ -531,8 +541,7 @@ impl<T: Node> Queue<T> {
     /// // SAFETY: live boxed nodes on no queue, minted from their owning pointers, freed below.
     /// let mut bucket: Queue<Waiter> = waiters.iter().map(|&w| unsafe { Unqueued::new(w) }).collect();
     ///
-    /// // Wake at most two of the waiters under key 7, first parked first.
-    /// let mut left = 2;
+    /// let mut left = 2; // Wake at most two of the waiters under key 7, first parked first.
     /// // SAFETY: each pointer names one of the live boxed nodes, read between queue operations.
     /// let mut woken = bucket.extract_if(|w| left > 0 && unsafe { (*w.as_ptr()).key } == 7 && { left -= 1; true });
     /// assert!(woken.pop_front().is_some_and(|t| t == waiters[0]));
@@ -591,7 +600,8 @@ impl<T: Node> Queue<T> {
     /// The queued nodes, oldest first, as pointers. The walk reads each node's link and nothing
     /// else, and the shared borrow of the queue stops a push or a pop while it runs, so a caller
     /// can count or find nodes without taking them off. Dereferencing a pointer it yields is still
-    /// the caller's `unsafe`, under the same rules as a token's.
+    /// the caller's `unsafe`, under the same rules as a token's: the caller may reach the node's
+    /// other fields through it, and a reference to the node must end before the walk moves on.
     ///
     /// # Examples
     ///
@@ -827,7 +837,9 @@ mod verification {
                     let expect = model[m_head];
                     m_head += 1;
                     queued[expect] = false;
-                    let token = popped.expect("lost a node");
+                    let Some(token) = popped else {
+                        panic!("lost a node")
+                    };
                     // SAFETY: pop returns only nodes we pushed, all still valid.
                     let got = unsafe { (*token.as_ptr()).tag };
                     assert_eq!(got, expect, "not FIFO");
@@ -856,7 +868,9 @@ mod verification {
             // once from the array's own pointer, and the harness is the only accessor.
             q.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(i))) });
         }
-        let token = q.pop_front().expect("lost a node");
+        let Some(token) = q.pop_front() else {
+            panic!("lost a node")
+        };
         // SAFETY: pop returns only nodes we pushed, all still valid.
         assert!(unsafe { read_link(token.as_non_null()) }.is_none());
     }
@@ -899,7 +913,9 @@ mod verification {
         // SAFETY: node 3 was never pushed and has no token yet.
         q.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(3))) });
         for expect in (0..count).filter(|&i| i != victim).chain([3]) {
-            let token = q.pop_front().expect("lost a node");
+            let Some(token) = q.pop_front() else {
+                panic!("lost a node")
+            };
             // SAFETY: pop returns only nodes we pushed, all still valid.
             assert_eq!(unsafe { (*token.as_ptr()).tag }, expect);
         }
