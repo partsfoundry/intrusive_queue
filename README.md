@@ -76,7 +76,8 @@ counters:
 
 The harnesses cover the list logic. They do not cover the caller's contract: no proof here shows
 that a caller kept a node alive or minted its token from the owning pointer. Miri covers the
-aliasing side through the tests, and the repository's weekly workflow runs it.
+aliasing side through the tests, and the repository's weekly workflow runs it; see
+[Running Miri](#running-miri).
 
 ## The caller's contract
 
@@ -105,7 +106,9 @@ access derives from: the one `Box::into_raw` returned, the pointer a table store
 on a local the program does not name again. A token minted from a reborrow, such as
 `NonNull::from(&mut *owner)`, dies at the owner's next `&mut` reborrow under Rust's aliasing
 rules. The queue's next use of that token is then undefined behavior. Miri reports it under both
-Stacked Borrows and Tree Borrows. The test
+Stacked Borrows and Tree Borrows when the reborrow covers the whole node, such as
+`&mut *owner` or passing `&mut owner` to a function. It may stay silent when the owner writes only
+one field, so a clean Miri run does not show that the rule held. The test
 `a_token_from_the_owning_pointer_survives_later_borrows` runs the safe shape.
 
 A dropped token strands its node, and so does a dropped queue that still holds nodes: queuing
@@ -114,7 +117,9 @@ one again needs a fresh mint. `Queue` has no `Drop`, so a caller can move a queu
 
 `Queue<T>` is `Send` only when `T` is, and `Sync` only when `T` is, as `LinkedList<T>` is.
 `Link<T>` follows the same rule, so a node built on it is `Send` or `Sync` exactly when its other
-fields are. `Unqueued<T>` is never `Send`, since `NonNull<T>` is not.
+fields are. `Unqueued<T>` is not `Send`, but only because `NonNull<T>` is not, and that is no
+guarantee: a token pushed onto a queue crosses threads with the queue whenever `Queue<T>` is
+`Send`.
 
 ## Building and testing
 
@@ -127,7 +132,7 @@ cargo build --lib --target riscv64imac-unknown-none-elf
 ```
 
 The crate has no features, so a plain `cargo test` runs every unit test and doctest. A pass
-prints three `test result: ok.` lines with no failures: the unit tests, then the doctests, then the
+prints three `test result: ok.` lines with no failures on a stable toolchain: the unit tests, then the doctests, then the
 `compile_fail` doctests, which rustdoc runs on their own. They cover a double push (`E0382`), a
 queue of `Rc` nodes sent to another thread (`E0277`) and a queue of `Cell` nodes shared with
 another thread (`E0277`).
@@ -150,9 +155,15 @@ To run one harness, give its full path, because `--exact` refuses a bare name:
 cargo kani --harness verification::a_popped_node_leaves_with_a_clear_link --exact
 ```
 
-A passing run prints lines that look alarming and mean nothing. They are the `use of an unstable
-feature` warning, and many `aborting path on assume(false)` lines, which are paths Kani discards on
-purpose. The answer is the last line, `Complete - 5 successfully verified harnesses, 0 failures, 5
+A passing run prints lines that look alarming and mean nothing:
+
+- the warning `use of an unstable feature` for `#![feature(register_tool)]`;
+- the warning `Found the following unsupported constructs: caller_location (1), foreign function
+  (1)`, with the note that verification fails if one of them is reachable. Neither is reachable
+  from a harness, and a reachable one would fail the run;
+- many `aborting path on assume(false)` lines, which are paths Kani discards on purpose;
+- `Unwinding loop` lines whose paths name a toolchain directory on another machine, where Kani's
+  standard library was built. The answer is the last line, `Complete - 5 successfully verified harnesses, 0 failures, 5
 total.`, and `cargo kani` exits 0.
 
 ### Running one falsification patch
@@ -171,6 +182,21 @@ The failing run prints
 `VERIFICATION:- FAILED`. It ends with
 `Complete - 0 successfully verified harnesses, 1 failures, 1 total.`, and `cargo kani` exits 1. Each patch's opening lines name the
 check it expects to fail.
+
+### Running Miri
+
+Miri checks the tests against Rust's aliasing rules. It needs a nightly toolchain with the `miri`
+component. The weekly workflow runs the first command, under Stacked Borrows, Miri's default; the
+second runs the same tests under Tree Borrows:
+
+```sh
+rustup toolchain install nightly --profile minimal --component miri
+cargo +nightly miri test
+MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test
+```
+
+Each takes a few seconds. A pass prints two `test result: ok.` lines, not three: under Miri,
+rustdoc counts the `compile_fail` doctests with the others.
 
 ## BUGS
 

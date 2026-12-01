@@ -7,12 +7,12 @@ wrong until the next push, which links the new node behind the node that has alr
 Expected to fail: the harness's check that the node pushed after the removal comes out, whenever
 the removed node was the tail. With one node queued, `head` is `None` after the removal, the push
 takes the `Some` arm on the stale tail, and the queue reports itself empty while the pushed node
-is lost.
+is lost. Kani prints the failed check as `lost a node`.
 
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -578,9 +578,6 @@
+@@ -590,9 +590,6 @@
                  Some(previous) => write_link(previous, next),
                  None => self.head = next,
              }

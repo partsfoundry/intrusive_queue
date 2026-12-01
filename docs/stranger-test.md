@@ -18,25 +18,15 @@ What a run is:
    not against the stranger.
 4. Record the date on the line below.
 
-Last run: 2026-11-22
+Last run: 2026-12-01
 
-## What the last run did
-
-A fresh clone and the README, on a machine that already had Rust, the 1.85 toolchain and Kani
-0.68.0. It followed "Building and testing", "Running the proofs", the falsification commands and
-"Minimum Rust version" command by command.
-
-- `cargo test` passes: 10 unit tests, 5 doctests and 2 compile-fail doctests. The three bare-metal
-  builds finish.
-- `cargo kani` ends with `Complete - 4 successfully verified harnesses, 0 failures, 4 total.`
-  after under three minutes, with the warnings and `aborting path on assume(false)` lines the
-  README says to expect. The one-harness command verifies one harness.
-- The README's three falsification commands do what it says: the patched run names the failed
-  assertion and ends with `0 successfully verified harnesses, 1 failures, 1 total.`, and the
-  reverse patch leaves the tree clean.
-- At Rust 1.85, the stated minimum, `cargo test` and the three bare-metal builds pass.
-
-The run found one gap: the README did not say what a passing `cargo test` prints, three result
-lines a stranger could not tell apart. The README now names each line.
-
-Result: pass.
+Result of that run: the stranger built the crate, passed 17 unit tests, 7 doctests and 3
+`compile_fail` doctests, built it for the three bare-metal targets and at Rust 1.85, proved all
+five Kani harnesses in about two minutes at about 1.2 gigabytes of peak memory, turned each harness
+red with its falsification patch and reverted it, ran the tests under Miri with both borrow
+models, and checked 11 claims of its own against the crate, all of which held, without reading any
+source file. Kani, the 1.85 toolchain, the targets and Miri were already present, so the run did
+not show whether an install from the README works. It found no wrong answer from the crate. It
+found nine gaps in the README and rustdoc, among them a Miri command the README did not give and
+two safety texts that read stricter or looser than the contract, and the change that recorded the
+run fixed all nine. The full record is in [the run appendix](stranger-test-run-2026-12-01.md).
