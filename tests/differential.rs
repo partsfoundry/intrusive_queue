@@ -80,11 +80,86 @@ fn draining_and_refilling_agrees_with_the_model() {
     Harness::run(&ops);
 }
 
-/// Seeded pseudo-random sequences, fewer and shorter under Miri.
+/// A filter that panics: the nodes already picked are stranded, the rest stay, in order, with the
+/// length right. Run under Miri, this walks the unwind path too.
 #[test]
-fn pseudo_random_sequences_agree_with_the_model() {
-    let (sequences, length) = if cfg!(miri) { (3, 60) } else { (3000, 300) };
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+fn a_panicking_extract_if_filter_keeps_the_rest_in_order() {
+    let push = |node| Op::PushBack { queue: 0, node };
+    let ops = [
+        push(0),
+        push(1),
+        push(2),
+        push(3),
+        push(4),
+        // Picks position 0 and 1, then panics on position 3: nodes 0 and 1 are stranded, and
+        // nodes 2, 3 and 4 stay.
+        Op::ExtractIfPanic {
+            queue: 0,
+            at: 3,
+            rule: Rule::Position(0b0011),
+        },
+        Op::PopFront { queue: 0 },
+        // The panic comes on the first visit: nothing is picked.
+        Op::ExtractIfPanic {
+            queue: 0,
+            at: 0,
+            rule: Rule::All,
+        },
+        // Past the end: no panic, the picked nodes are dropped with the extracted queue.
+        Op::ExtractIfPanic {
+            queue: 0,
+            at: 7,
+            rule: Rule::Id(0b1_0000),
+        },
+        // The stranded nodes are minted again and pushed.
+        push(0),
+        push(1),
+        Op::ExtractIfPanic {
+            queue: 1,
+            at: 0,
+            rule: Rule::All,
+        }, // an empty queue
+    ];
+    Harness::run(&ops);
+}
+
+/// Dropping a queue that holds nodes strands them; minting them again and pushing them works, and
+/// so does minting after a token was dropped unused.
+#[test]
+fn stranded_nodes_can_be_minted_again() {
+    let push = |queue, node| Op::PushBack { queue, node };
+    let ops = [
+        push(0, 0),
+        push(0, 1),
+        push(0, 2),
+        push(1, 3),
+        Op::DropQueue { queue: 0 },
+        Op::DropQueue { queue: 2 }, // an empty queue
+        Op::DropToken { queue: 1, node: 1 },
+        Op::DropToken { queue: 1, node: 3 }, // on a queue: skipped
+        Op::Remove { queue: 1, node: 0 },    // a stranded node is on no queue
+        push(2, 0),
+        Op::Extend {
+            queue: 2,
+            first: 0,
+            count: 6,
+        },
+        Op::DropQueue { queue: 1 },
+        Op::Collect {
+            queue: 0,
+            first: 0,
+            count: 5,
+        },
+        Op::Append { into: 0, from: 2 },
+    ];
+    Harness::run(&ops);
+}
+
+/// Seeded pseudo-random sequences, four seeds in four tests. Miri interprets on one thread, so it
+/// runs a smaller sample (about three minutes in all) than the host does.
+fn random_sequences(seed: u64) {
+    let (sequences, length) = if cfg!(miri) { (3, 60) } else { (1000, 300) };
+    let mut state = seed;
     for _ in 0..sequences {
         let ops: Vec<Op> = (0..length)
             .map(|_| {
@@ -97,4 +172,24 @@ fn pseudo_random_sequences_agree_with_the_model() {
             .collect();
         Harness::run(&ops);
     }
+}
+
+#[test]
+fn pseudo_random_sequences_agree_with_the_model_a() {
+    random_sequences(0x9e37_79b9_7f4a_7c15);
+}
+
+#[test]
+fn pseudo_random_sequences_agree_with_the_model_b() {
+    random_sequences(0xd1b5_4a32_d192_ed03);
+}
+
+#[test]
+fn pseudo_random_sequences_agree_with_the_model_c() {
+    random_sequences(0x8cb9_2ba7_2f3d_8dd7);
+}
+
+#[test]
+fn pseudo_random_sequences_agree_with_the_model_d() {
+    random_sequences(0x1234_5678_9abc_def1);
 }

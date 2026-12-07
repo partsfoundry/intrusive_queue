@@ -84,11 +84,14 @@ aliasing side through the tests, and the repository's weekly workflow runs it; s
 One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
 models with the same sequence of operations and checks that they agree after every step: push, pop,
 `remove` (of a node on the queue, on another queue, on none, and of a pointer that names no node),
-`append`, `extract_if` with a fuzzer-chosen predicate, `extend` and `collect`. Each step compares
-order, length, front and the walk, and checks that a node that leaves a queue carries a clear link.
-The harness owns a fixed arena of boxed nodes and pushes only a node its model says is on no queue,
+`append`, `extract_if` with a fuzzer-chosen predicate, `extend` and `collect`. Three more strand
+nodes and mint them again: an `extract_if` filter that panics, dropping a queue that still holds
+nodes, and dropping a token unused. Each step compares order, length, front and the walk (bounded,
+so a cyclic chain fails an assertion and does not hang), checks that a node that leaves a queue
+carries a clear link, and probes the tail by pushing a spare node and removing it again. The
+harness owns a fixed arena of boxed nodes and pushes only a node its model says is on no queue,
 so a failure is a bug in the crate. The same harness runs as a host test, `tests/differential.rs`,
-so Miri checks the aliasing rules over the same operations.
+so Miri checks the aliasing rules over the same harness, on a smaller sample.
 
 ```sh
 cargo +nightly fuzz run differential fuzz/corpus/differential fuzz/seeds/differential
@@ -212,7 +215,7 @@ cargo +nightly miri test
 MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test
 ```
 
-The unit tests take a few seconds; the differential test adds about a minute under Miri. A pass
+The unit tests take a few seconds; the differential test adds about three minutes under Miri. A pass
 prints three `test result: ok.` lines (the unit tests, the differential test and the doctests),
 not four: under Miri, rustdoc counts the `compile_fail` doctests with the others.
 

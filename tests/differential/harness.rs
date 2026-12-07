@@ -12,7 +12,8 @@
 //!   after the last queue operation.
 //! - The model records which queue each node is on. A token is minted only for a node the model
 //!   says is on no queue, and only once a pop, a remove or an extract has handed the previous
-//!   token back (rule 1).
+//!   token back, or its queue was dropped or its extract panicked (rule 1). Such a stranded node
+//!   may keep a stale link, so the clear-link check skips it until a queue clears it.
 //! - No reference to a node is ever formed. Reads go through raw pointers, between queue
 //!   operations (rule 3).
 //!
@@ -24,6 +25,7 @@
 use core::ptr::NonNull;
 use intrusive_queue::{Link, Node, Queue, Unqueued};
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// How many nodes the arena holds. More than a few queues need, so a queue can grow long and many
 /// nodes can be off every queue at once.
@@ -94,7 +96,20 @@ pub enum Op {
     Extend { queue: u8, first: u8, count: u8 },
     /// Replace an empty queue with one collected from up to `count` nodes that are on no queue.
     Collect { queue: u8, first: u8, count: u8 },
+    /// Run `extract_if` with a filter that panics on its `at % 8`-th visit (never, if the queue is
+    /// shorter), catch the panic, and check the queue keeps the rest, in order, with its length
+    /// right. The nodes already picked are stranded.
+    ExtractIfPanic { queue: u8, at: u8, rule: Rule },
+    /// Drop a queue that may still hold nodes, which strands them: they stay linked, no token
+    /// exists for them, and they may be minted again.
+    DropQueue { queue: u8 },
+    /// For a node on no queue (stranded or not): mint a token, drop it unused, mint another and
+    /// push that onto a queue.
+    DropToken { queue: u8, node: u8 },
 }
+
+/// The payload the panicking filter unwinds with, so the harness can tell it from a real panic.
+struct FilterPanic;
 
 impl Op {
     /// A step made from random words, for tests that have no fuzzer to choose one.
@@ -102,7 +117,13 @@ impl Op {
         let byte = |shift: u32| (word >> shift) as u8;
         let (queue, other, node) = (byte(8), byte(16), byte(24));
         let mask = (word >> 32) as u16;
-        match byte(0) % 16 {
+        let rule = match (word >> 48) % 4 {
+            0 => Rule::All,
+            1 => Rule::Nothing,
+            2 => Rule::Position(mask),
+            _ => Rule::Id(mask),
+        };
+        match byte(0) % 20 {
             0..=4 => Op::PushBack { queue, node },
             5..=7 => Op::PopFront { queue },
             8 | 9 => Op::Remove { queue, node },
@@ -111,26 +132,28 @@ impl Op {
                 into: queue,
                 from: other,
             },
-            13 => Op::ExtractIf {
+            13 | 14 => Op::ExtractIf {
                 queue,
                 into: other,
-                rule: match (word >> 48) % 4 {
-                    0 => Rule::All,
-                    1 => Rule::Nothing,
-                    2 => Rule::Position(mask),
-                    _ => Rule::Id(mask),
-                },
+                rule,
             },
-            14 => Op::Extend {
+            15 => Op::Extend {
                 queue,
                 first: node,
                 count: other % 6,
             },
-            _ => Op::Collect {
+            16 => Op::Collect {
                 queue,
                 first: node,
                 count: other % 6,
             },
+            17 => Op::ExtractIfPanic {
+                queue,
+                at: other,
+                rule,
+            },
+            18 => Op::DropQueue { queue },
+            _ => Op::DropToken { queue, node },
         }
     }
 }
@@ -142,6 +165,9 @@ pub struct Harness {
     model: [VecDeque<usize>; QUEUES],
     /// The queue each node is on, by the model.
     on: [Option<usize>; NODES],
+    /// Nodes a dropped queue or a panicked `extract_if` left linked: on no queue for minting, but
+    /// their links may be set, so the cleared-link check skips them until a queue clears one.
+    stranded: [bool; NODES],
 }
 
 impl Harness {
@@ -165,6 +191,7 @@ impl Harness {
             queues: [const { Queue::new() }; QUEUES],
             model: [const { VecDeque::new() }; QUEUES],
             on: [None; NODES],
+            stranded: [false; NODES],
         }
     }
 
@@ -194,6 +221,7 @@ impl Harness {
             "harness bug: minting for a queued node"
         );
         self.on[node] = Some(queue);
+        self.stranded[node] = false;
         // SAFETY: the node is boxed and live until the harness drops; the model says it is on no
         // queue and the previous token, if any, was handed back and dropped; the pointer is the
         // one `Box::into_raw` returned; the harness forms no reference to it.
@@ -208,6 +236,7 @@ impl Harness {
             "node {id} left a queue with a link still set"
         );
         self.on[id] = None;
+        self.stranded[id] = false;
         id
     }
 
@@ -329,8 +358,103 @@ impl Harness {
                     self.model[queue].extend(nodes);
                 }
             }
+            Op::ExtractIfPanic { queue, at, rule } => {
+                let (queue, at) = (queue_of(queue), usize::from(at) % 8);
+                let before: Vec<usize> = self.model[queue].iter().copied().collect();
+                let mut visits = Vec::new();
+                let queue_under_test = &mut self.queues[queue];
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    queue_under_test.extract_if(|node| {
+                        let id = Self::id_of(node);
+                        let position = visits.len();
+                        visits.push(id);
+                        if position == at {
+                            // `resume_unwind` skips the panic hook, which under the fuzzer aborts.
+                            resume_unwind(Box::new(FilterPanic));
+                        }
+                        rule.picks(position, id)
+                    })
+                }));
+                // The nodes before position `at` were each picked or kept; from `at` on, none was
+                // touched. With no panic, `at` is past the end and the whole queue was walked.
+                let walked = if outcome.is_ok() { before.len() } else { at };
+                if let Err(payload) = &outcome {
+                    assert!(payload.is::<FilterPanic>(), "an unexpected panic payload");
+                }
+                let visited = if outcome.is_ok() {
+                    before.len()
+                } else {
+                    at + 1
+                };
+                assert_eq!(visits, before[..visited], "extract_if visit order");
+                let mut kept: VecDeque<usize> = VecDeque::new();
+                for (position, &id) in before.iter().enumerate() {
+                    if position < walked && rule.picks(position, id) {
+                        // Picked: it left in the extracted queue, which is dropped here, so the
+                        // node is stranded.
+                        self.on[id] = None;
+                        self.stranded[id] = true;
+                    } else {
+                        kept.push_back(id);
+                    }
+                }
+                self.model[queue] = kept;
+                drop(outcome);
+            }
+            Op::DropQueue { queue } => {
+                let queue = queue_of(queue);
+                // Assigning drops the old queue, nodes and all.
+                self.queues[queue] = Queue::new();
+                for id in self.model[queue].drain(..) {
+                    self.on[id] = None;
+                    self.stranded[id] = true;
+                }
+            }
+            Op::DropToken { queue, node } => {
+                let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
+                if self.on[node].is_none() {
+                    // SAFETY: as in `mint`: boxed, live, on no queue, from the owning pointer. This
+                    // token is dropped unused, which leaves the node on no queue, so the next
+                    // `mint` is a fresh one for the same node.
+                    drop(unsafe { Unqueued::new(self.arena[node]) });
+                    let token = self.mint(queue, node);
+                    self.queues[queue].push_back(token);
+                    self.model[queue].push_back(node);
+                }
+            }
         }
+        self.probe_tails();
         self.check();
+    }
+
+    /// The tail is where the next push lands. For each queue, if a node is on no queue, push it,
+    /// require that the walk now ends with it and agrees with the model plus that node, then
+    /// remove it and require the queue to match the model again. This reads the tail pointer
+    /// through its effect, so a stale tail shows as a node linked after the wrong one.
+    fn probe_tails(&mut self) {
+        let Some(node) = (0..NODES).find(|&node| self.on[node].is_none()) else {
+            return;
+        };
+        for index in 0..QUEUES {
+            // SAFETY: as in `mint`; the node is taken back below before any other use.
+            let token = unsafe { Unqueued::new(self.arena[node]) };
+            self.queues[index].push_back(token);
+            let mut expected = self.model[index].clone();
+            expected.push_back(node);
+            check_queue(
+                &self.queues[index],
+                &expected,
+                &format!("queue {index} after a probe push"),
+            );
+            let token = self.queues[index].remove(self.arena[node]);
+            let token = token.expect("the probe node is the queue's tail, so remove finds it");
+            assert!(
+                Self::link_is_clear(token.as_non_null()),
+                "the probe node left queue {index} with a link set"
+            );
+            // Cleared by `remove`: the node is no longer stranded, if it was.
+            self.stranded[node] = false;
+        }
     }
 
     /// Every queue agrees with its model, and every node on no queue has a clear link.
@@ -351,7 +475,7 @@ impl Harness {
                 usize::from(on.is_some()),
                 "harness bug: node {node} bookkeeping"
             );
-            if on.is_none() {
+            if on.is_none() && !self.stranded[node] {
                 assert!(
                     Self::link_is_clear(self.arena[node]),
                     "node {node} is on no queue but its link is set"
@@ -400,7 +524,12 @@ fn check_queue(queue: &Queue<Item>, model: &VecDeque<usize>, what: &str) {
         model.front().copied(),
         "{what}: front"
     );
-    let walked: Vec<usize> = queue.iter().map(Harness::id_of).collect();
+    // `take(len + 1)` makes a cyclic chain fail the length check instead of hanging the run.
+    let walked: Vec<usize> = queue
+        .iter()
+        .take(model.len() + 1)
+        .map(Harness::id_of)
+        .collect();
     let expected: Vec<usize> = model.iter().copied().collect();
     assert_eq!(walked, expected, "{what}: iter order");
     let mut walk = queue.iter();
@@ -423,12 +552,18 @@ fn check_queue(queue: &Queue<Item>, model: &VecDeque<usize>, what: &str) {
         "{what}: iter len after one"
     );
     assert_eq!(
-        rest.count(),
+        rest.take(model.len() + 1).count(),
         model.len().saturating_sub(1),
         "{what}: cloned walk count"
     );
-    assert_eq!(walk.by_ref().count(), model.len().saturating_sub(1));
+    assert_eq!(
+        walk.by_ref().take(model.len() + 1).count(),
+        model.len().saturating_sub(1)
+    );
     assert!(walk.next().is_none(), "{what}: the walk is fused");
-    let into: Vec<usize> = IntoIterator::into_iter(queue).map(Harness::id_of).collect();
+    let into: Vec<usize> = IntoIterator::into_iter(queue)
+        .take(model.len() + 1)
+        .map(Harness::id_of)
+        .collect();
     assert_eq!(into, expected, "{what}: into_iter order");
 }
