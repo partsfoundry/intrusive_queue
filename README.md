@@ -82,16 +82,19 @@ aliasing side through the tests, and the repository's weekly workflow runs it; s
 ## What is fuzzed
 
 One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
-models with the same sequence of operations and checks that they agree after every step: push, pop,
-`remove` (of a node on the queue, on another queue, on none, and of a pointer that names no node),
-`append`, `extract_if` with a fuzzer-chosen predicate, `extend` and `collect`. Three more strand
-nodes and mint them again: an `extract_if` filter that panics, dropping a queue that still holds
-nodes, and dropping a token unused. Each step compares order, length, front and the walk (bounded,
-so a cyclic chain fails an assertion and does not hang), checks that a node that leaves a queue
-carries a clear link, and probes the tail by pushing a spare node and removing it again. The
-harness owns a fixed arena of boxed nodes and pushes only a node its model says is on no queue,
-so a failure is a bug in the crate. The same harness runs as a host test, `tests/differential.rs`,
-so Miri checks the aliasing rules over the same harness, on a smaller sample.
+models with the same sequence of operations. They must agree after every step. The operations are
+push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate, and `remove`
+of a node on the queue, on another queue, on none, or of a pointer that names no node.
+
+Three more strand nodes and mint them again: an `extract_if` filter that panics, dropping a queue
+that still holds nodes, and dropping a token unused.
+
+Each step compares order, length, front and the walk. The walk is bounded, so a cyclic chain
+fails an assertion and does not hang. A node that leaves a queue must carry a clear link. A probe
+pushes a spare node and removes it again, which checks the tail. The harness owns a fixed arena of
+boxed nodes and pushes only a node its model says is on no queue, so a failure is a bug in the
+crate. The same harness runs as a host test, `tests/differential.rs`, so Miri checks the aliasing
+rules over the same harness, on a smaller sample.
 
 ```sh
 cargo +nightly fuzz run differential fuzz/corpus/differential fuzz/seeds/differential

@@ -10,6 +10,10 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+[package.metadata.cargo-machete]
+# Both are used by the shared harness, which lives outside this crate's own sources.
+ignored = ["arbitrary", "intrusive_queue"]
+
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
