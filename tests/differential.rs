@@ -1,6 +1,6 @@
 //! The differential harness replayed without a fuzzer: fixed sequences and seeded pseudo-random
 //! ones. The same file runs under Miri (`cargo +nightly miri test`), which checks the aliasing
-//! rules as well as the behaviour. The fuzz target in `fuzz/` includes the same harness.
+//! rules as well as the behavior. The fuzz target in `fuzz/` includes the same harness.
 
 #[path = "differential/harness.rs"]
 mod harness;
