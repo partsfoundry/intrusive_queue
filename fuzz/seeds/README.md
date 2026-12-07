@@ -1,6 +1,6 @@
 # Fuzz seeds
 
-Inputs the `differential` target starts from, committed on purpose. Each is a sequence of `Op`s
+Inputs the `differential` target starts from, committed on purpose. Each is a sequence of `Operation`s
 in the encoding `arbitrary` reads. Pass the directory as a read-only corpus after the target's own
 scratch corpus:
 

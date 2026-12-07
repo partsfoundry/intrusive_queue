@@ -1,6 +1,6 @@
 //! Fuzz `Queue` against a `VecDeque` model, differentially.
 //!
-//! The input is a sequence of `Op`s (see the harness). Each drives three real queues and three
+//! The input is a sequence of `Operation`s (see the harness). Each drives three real queues and three
 //! models in step: push, pop, remove (of a node on that queue, on another, on none, and of a
 //! foreign pointer), append, `extract_if` with a fuzzer-chosen predicate, extend and collect. After
 //! every step the queues must agree with the models on order, length, front and the walk, and a
@@ -15,9 +15,9 @@
 #[path = "../../tests/differential/harness.rs"]
 mod harness;
 
-use harness::{Harness, Op};
+use harness::{Harness, Operation};
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|ops: Vec<Op>| {
-    Harness::run(&ops);
+fuzz_target!(|operations: Vec<Operation>| {
+    Harness::run(&operations);
 });

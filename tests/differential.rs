@@ -5,87 +5,87 @@
 #[path = "differential/harness.rs"]
 mod harness;
 
-use harness::{Harness, Op, Rule};
+use harness::{Harness, Operation, Rule};
 
 /// The same walk the fuzz seeds take: fill, pop, remove, join, extract, drain and refill.
 #[test]
 fn a_fixed_sequence_agrees_with_the_model() {
-    let push = |queue, node| Op::PushBack { queue, node };
-    let ops = [
+    let push = |queue, node| Operation::PushBack { queue, node };
+    let operations = [
         push(0, 0),
         push(0, 1),
         push(0, 2),
         push(1, 3),
         push(1, 4),
         push(0, 1), // already queued: skipped
-        Op::Remove { queue: 0, node: 1 },
-        Op::Remove { queue: 0, node: 1 }, // now on no queue
-        Op::Remove { queue: 0, node: 3 }, // on the other queue
-        Op::RemoveForeign { queue: 1 },
-        Op::Append { into: 0, from: 1 },
-        Op::Append { into: 2, from: 1 }, // an empty source
-        Op::ExtractIf {
+        Operation::Remove { queue: 0, node: 1 },
+        Operation::Remove { queue: 0, node: 1 }, // now on no queue
+        Operation::Remove { queue: 0, node: 3 }, // on the other queue
+        Operation::RemoveForeign { queue: 1 },
+        Operation::Append { into: 0, from: 1 },
+        Operation::Append { into: 2, from: 1 }, // an empty source
+        Operation::ExtractIf {
             queue: 0,
             into: 2,
             rule: Rule::Position(0b0101),
         },
-        Op::ExtractIf {
+        Operation::ExtractIf {
             queue: 2,
             into: 2,
             rule: Rule::Id(0b1_0100),
         },
-        Op::ExtractIf {
+        Operation::ExtractIf {
             queue: 0,
             into: 1,
             rule: Rule::All,
         },
-        Op::PopFront { queue: 1 },
-        Op::PopFront { queue: 1 },
-        Op::PopFront { queue: 1 },
-        Op::PopFront { queue: 1 },
-        Op::Extend {
+        Operation::PopFront { queue: 1 },
+        Operation::PopFront { queue: 1 },
+        Operation::PopFront { queue: 1 },
+        Operation::PopFront { queue: 1 },
+        Operation::Extend {
             queue: 0,
             first: 5,
             count: 4,
         },
-        Op::Collect {
+        Operation::Collect {
             queue: 1,
             first: 9,
             count: 3,
         },
-        Op::Append { into: 0, from: 0 }, // the same queue: skipped
-        Op::ExtractIf {
+        Operation::Append { into: 0, from: 0 }, // the same queue: skipped
+        Operation::ExtractIf {
             queue: 0,
             into: 1,
             rule: Rule::Nothing,
         },
     ];
-    Harness::run(&ops);
+    Harness::run(&operations);
 }
 
 /// Drained to empty and refilled, where a stale tail would show.
 #[test]
 fn draining_and_refilling_agrees_with_the_model() {
-    let mut ops = Vec::new();
+    let mut operations = Vec::new();
     for round in 0..4 {
         for node in 0..3 {
-            ops.push(Op::PushBack { queue: 0, node });
+            operations.push(Operation::PushBack { queue: 0, node });
         }
-        ops.push(Op::Remove {
+        operations.push(Operation::Remove {
             queue: 0,
             node: round % 3,
         });
-        ops.extend([Op::PopFront { queue: 0 }; 3]);
+        operations.extend([Operation::PopFront { queue: 0 }; 3]);
     }
-    Harness::run(&ops);
+    Harness::run(&operations);
 }
 
 /// A filter that panics: the nodes already picked are stranded, the rest stay, in order, with the
 /// length right. Run under Miri, this walks the unwind path too.
 #[test]
 fn a_panicking_extract_if_filter_keeps_the_rest_in_order() {
-    let push = |node| Op::PushBack { queue: 0, node };
-    let ops = [
+    let push = |node| Operation::PushBack { queue: 0, node };
+    let operations = [
         push(0),
         push(1),
         push(2),
@@ -93,20 +93,20 @@ fn a_panicking_extract_if_filter_keeps_the_rest_in_order() {
         push(4),
         // Picks position 0 and 1, then panics on position 3: nodes 0 and 1 are stranded, and
         // nodes 2, 3 and 4 stay.
-        Op::ExtractIfPanic {
+        Operation::ExtractIfPanic {
             queue: 0,
             at: 3,
             rule: Rule::Position(0b0011),
         },
-        Op::PopFront { queue: 0 },
+        Operation::PopFront { queue: 0 },
         // The panic comes on the first visit: nothing is picked.
-        Op::ExtractIfPanic {
+        Operation::ExtractIfPanic {
             queue: 0,
             at: 0,
             rule: Rule::All,
         },
         // Past the end: no panic, the picked nodes are dropped with the extracted queue.
-        Op::ExtractIfPanic {
+        Operation::ExtractIfPanic {
             queue: 0,
             at: 7,
             rule: Rule::Id(0b1_0000),
@@ -114,45 +114,45 @@ fn a_panicking_extract_if_filter_keeps_the_rest_in_order() {
         // The stranded nodes are minted again and pushed.
         push(0),
         push(1),
-        Op::ExtractIfPanic {
+        Operation::ExtractIfPanic {
             queue: 1,
             at: 0,
             rule: Rule::All,
         }, // an empty queue
     ];
-    Harness::run(&ops);
+    Harness::run(&operations);
 }
 
 /// Dropping a queue that holds nodes strands them; minting them again and pushing them works, and
 /// so does minting after a token was dropped unused.
 #[test]
 fn stranded_nodes_can_be_minted_again() {
-    let push = |queue, node| Op::PushBack { queue, node };
-    let ops = [
+    let push = |queue, node| Operation::PushBack { queue, node };
+    let operations = [
         push(0, 0),
         push(0, 1),
         push(0, 2),
         push(1, 3),
-        Op::DropQueue { queue: 0 },
-        Op::DropQueue { queue: 2 }, // an empty queue
-        Op::DropToken { queue: 1, node: 1 },
-        Op::DropToken { queue: 1, node: 3 }, // on a queue: skipped
-        Op::Remove { queue: 1, node: 0 },    // a stranded node is on no queue
+        Operation::DropQueue { queue: 0 },
+        Operation::DropQueue { queue: 2 }, // an empty queue
+        Operation::DropToken { queue: 1, node: 1 },
+        Operation::DropToken { queue: 1, node: 3 }, // on a queue: skipped
+        Operation::Remove { queue: 1, node: 0 },    // a stranded node is on no queue
         push(2, 0),
-        Op::Extend {
+        Operation::Extend {
             queue: 2,
             first: 0,
             count: 6,
         },
-        Op::DropQueue { queue: 1 },
-        Op::Collect {
+        Operation::DropQueue { queue: 1 },
+        Operation::Collect {
             queue: 0,
             first: 0,
             count: 5,
         },
-        Op::Append { into: 0, from: 2 },
+        Operation::Append { into: 0, from: 2 },
     ];
-    Harness::run(&ops);
+    Harness::run(&operations);
 }
 
 /// Seeded pseudo-random sequences, four seeds in four tests. Miri interprets on one thread, so it
@@ -161,16 +161,16 @@ fn random_sequences(seed: u64) {
     let (sequences, length) = if cfg!(miri) { (3, 60) } else { (1000, 300) };
     let mut state = seed;
     for _ in 0..sequences {
-        let ops: Vec<Op> = (0..length)
+        let operations: Vec<Operation> = (0..length)
             .map(|_| {
                 // xorshift64*
                 state ^= state >> 12;
                 state ^= state << 25;
                 state ^= state >> 27;
-                Op::from_word(state.wrapping_mul(0x2545_f491_4f6c_dd1d))
+                Operation::from_word(state.wrapping_mul(0x2545_f491_4f6c_dd1d))
             })
             .collect();
-        Harness::run(&ops);
+        Harness::run(&operations);
     }
 }
 

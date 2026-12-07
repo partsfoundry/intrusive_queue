@@ -82,7 +82,7 @@ impl Rule {
 /// One step. Every index is taken modulo its range, so any bytes make a valid step.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(fuzzing, derive(arbitrary::Arbitrary))]
-pub enum Op {
+pub enum Operation {
     /// Push a node onto a queue, if the model says the node is on no queue; otherwise nothing.
     PushBack { queue: u8, node: u8 },
     /// Pop the front of a queue.
@@ -91,7 +91,7 @@ pub enum Op {
     Remove { queue: u8, node: u8 },
     /// Remove a pointer that names no arena node, which `remove` promises only to compare.
     RemoveForeign { queue: u8 },
-    /// Append one queue to another (a no-op when they are the same queue).
+    /// Append one queue to another (a no-operation when they are the same queue).
     Append { into: u8, from: u8 },
     /// Extract the nodes `rule` picks from a queue, check the extracted queue, and append it to
     /// another queue (the same one, to rotate).
@@ -115,9 +115,9 @@ pub enum Op {
 /// The payload the panicking filter unwinds with, so the harness can tell it from a real panic.
 struct FilterPanic;
 
-impl Op {
+impl Operation {
     /// A step made from random words, for tests that have no fuzzer to choose one.
-    pub fn from_word(word: u64) -> Op {
+    pub fn from_word(word: u64) -> Operation {
         let byte = |shift: u32| (word >> shift) as u8;
         let (queue, other, node) = (byte(8), byte(16), byte(24));
         let mask = (word >> 32) as u16;
@@ -128,36 +128,36 @@ impl Op {
             _ => Rule::Id(mask),
         };
         match byte(0) % 20 {
-            0..=4 => Op::PushBack { queue, node },
-            5..=7 => Op::PopFront { queue },
-            8 | 9 => Op::Remove { queue, node },
-            10 => Op::RemoveForeign { queue },
-            11 | 12 => Op::Append {
+            0..=4 => Operation::PushBack { queue, node },
+            5..=7 => Operation::PopFront { queue },
+            8 | 9 => Operation::Remove { queue, node },
+            10 => Operation::RemoveForeign { queue },
+            11 | 12 => Operation::Append {
                 into: queue,
                 from: other,
             },
-            13 | 14 => Op::ExtractIf {
+            13 | 14 => Operation::ExtractIf {
                 queue,
                 into: other,
                 rule,
             },
-            15 => Op::Extend {
+            15 => Operation::Extend {
                 queue,
                 first: node,
                 count: other % 6,
             },
-            16 => Op::Collect {
+            16 => Operation::Collect {
                 queue,
                 first: node,
                 count: other % 6,
             },
-            17 => Op::ExtractIfPanic {
+            17 => Operation::ExtractIfPanic {
                 queue,
                 at: other,
                 rule,
             },
-            18 => Op::DropQueue { queue },
-            _ => Op::DropToken { queue, node },
+            18 => Operation::DropQueue { queue },
+            _ => Operation::DropToken { queue, node },
         }
     }
 }
@@ -259,9 +259,9 @@ impl Harness {
     }
 
     /// Run one step, then check everything.
-    pub fn step(&mut self, op: Op) {
-        match op {
-            Op::PushBack { queue, node } => {
+    pub fn step(&mut self, operation: Operation) {
+        match operation {
+            Operation::PushBack { queue, node } => {
                 let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
                 if self.on[node].is_none() {
                     let token = self.mint(queue, node);
@@ -269,32 +269,32 @@ impl Harness {
                     self.model[queue].push_back(node);
                 }
             }
-            Op::PopFront { queue } => {
+            Operation::PopFront { queue } => {
                 let queue = queue_of(queue);
                 let expected = self.model[queue].pop_front();
                 let got = self.queues[queue].pop_front().map(|t| self.receive(t));
                 assert_eq!(got, expected, "pop_front on queue {queue}");
             }
-            Op::Remove { queue, node } => self.remove(queue, node),
-            Op::RemoveForeign { queue } => {
+            Operation::Remove { queue, node } => self.remove(queue, node),
+            Operation::RemoveForeign { queue } => {
                 let queue = queue_of(queue);
                 let got = self.queues[queue].remove(NonNull::dangling());
                 assert!(got.is_none(), "remove of a foreign pointer found a node");
             }
-            Op::Append { into, from } => self.append(into, from),
-            Op::ExtractIf { queue, into, rule } => self.extract_if(queue, into, rule),
-            Op::Extend {
+            Operation::Append { into, from } => self.append(into, from),
+            Operation::ExtractIf { queue, into, rule } => self.extract_if(queue, into, rule),
+            Operation::Extend {
                 queue,
                 first,
                 count,
             } => self.extend(queue, first, count),
-            Op::Collect {
+            Operation::Collect {
                 queue,
                 first,
                 count,
             } => self.collect(queue, first, count),
-            Op::ExtractIfPanic { queue, at, rule } => self.extract_if_panic(queue, at, rule),
-            Op::DropQueue { queue } => {
+            Operation::ExtractIfPanic { queue, at, rule } => self.extract_if_panic(queue, at, rule),
+            Operation::DropQueue { queue } => {
                 let queue = queue_of(queue);
                 // Assigning drops the old queue, nodes and all.
                 self.queues[queue] = Queue::new();
@@ -303,7 +303,7 @@ impl Harness {
                     self.stranded[id] = true;
                 }
             }
-            Op::DropToken { queue, node } => self.drop_token(queue, node),
+            Operation::DropToken { queue, node } => self.drop_token(queue, node),
         }
         self.probe_tails();
         self.check();
@@ -507,10 +507,10 @@ impl Harness {
     }
 
     /// Run a whole sequence, then pop every queue empty against its model.
-    pub fn run(ops: &[Op]) {
+    pub fn run(operations: &[Operation]) {
         let mut harness = Self::new();
-        for &op in ops {
-            harness.step(op);
+        for &operation in operations {
+            harness.step(operation);
         }
         for queue in 0..QUEUES {
             while let Some(expected) = harness.model[queue].pop_front() {
