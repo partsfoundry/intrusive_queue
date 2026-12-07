@@ -1,5 +1,7 @@
 # intrusive_queue
 
+[![crates.io](https://img.shields.io/crates/v/intrusive_queue.svg)](https://crates.io/crates/intrusive_queue)
+[![docs.rs](https://img.shields.io/docsrs/intrusive_queue)](https://docs.rs/intrusive_queue)
 [![check](https://github.com/partsfoundry/intrusive_queue/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/partsfoundry/intrusive_queue/actions/workflows/ci.yml?query=branch%3Amain)
 [![proofs](https://github.com/partsfoundry/intrusive_queue/actions/workflows/proofs.yml/badge.svg?branch=main)](https://github.com/partsfoundry/intrusive_queue/actions/workflows/proofs.yml?query=branch%3Amain)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/partsfoundry/intrusive_queue#license)
@@ -16,7 +18,13 @@ red.
 
 ## EXAMPLES
 
-A run queue: threads leave in the order they arrived.
+Add the crate to a project:
+
+```sh
+cargo add intrusive_queue
+```
+
+Then, a run queue: threads leave in the order they arrived.
 
 ```rust
 use core::ptr::NonNull;
