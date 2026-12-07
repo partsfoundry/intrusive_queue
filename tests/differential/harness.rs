@@ -158,6 +158,11 @@ impl Op {
     }
 }
 
+/// A queue index from a step's byte.
+fn queue_of(index: u8) -> usize {
+    usize::from(index) % QUEUES
+}
+
 /// The queues under test, their models, and the arena.
 pub struct Harness {
     arena: Vec<NonNull<Item>>,
@@ -251,7 +256,6 @@ impl Harness {
 
     /// Run one step, then check everything.
     pub fn step(&mut self, op: Op) {
-        let queue_of = |index: u8| usize::from(index) % QUEUES;
         match op {
             Op::PushBack { queue, node } => {
                 let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
@@ -267,140 +271,25 @@ impl Harness {
                 let got = self.queues[queue].pop_front().map(|t| self.receive(t));
                 assert_eq!(got, expected, "pop_front on queue {queue}");
             }
-            Op::Remove { queue, node } => {
-                let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
-                let expected = self.model[queue]
-                    .iter()
-                    .position(|&id| id == node)
-                    .and_then(|index| self.model[queue].remove(index));
-                let victim = self.arena[node];
-                let got = self.queues[queue].remove(victim).map(|t| self.receive(t));
-                assert_eq!(got, expected, "remove of node {node} from queue {queue}");
-            }
+            Op::Remove { queue, node } => self.remove(queue, node),
             Op::RemoveForeign { queue } => {
                 let queue = queue_of(queue);
                 let got = self.queues[queue].remove(NonNull::dangling());
                 assert!(got.is_none(), "remove of a foreign pointer found a node");
             }
-            Op::Append { into, from } => {
-                let (into, from) = (queue_of(into), queue_of(from));
-                if into != from {
-                    let mut taken = core::mem::take(&mut self.queues[from]);
-                    self.queues[into].append(&mut taken);
-                    assert!(taken.is_empty(), "append left its source non-empty");
-                    self.queues[from] = taken;
-                    let moved: Vec<usize> = self.model[from].drain(..).collect();
-                    for &node in &moved {
-                        self.on[node] = Some(into);
-                    }
-                    self.model[into].extend(moved);
-                }
-            }
-            Op::ExtractIf { queue, into, rule } => {
-                let (queue, into) = (queue_of(queue), queue_of(into));
-                let before: Vec<usize> = self.model[queue].iter().copied().collect();
-                let mut visits = Vec::new();
-                let mut extracted = self.queues[queue].extract_if(|node| {
-                    let id = Self::id_of(node);
-                    let position = visits.len();
-                    visits.push(id);
-                    rule.picks(position, id)
-                });
-                assert_eq!(
-                    visits, before,
-                    "extract_if must visit each node once, in order"
-                );
-                let (picked, kept): (Vec<_>, Vec<_>) = before
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .partition(|&(position, id)| rule.picks(position, id));
-                let picked: Vec<usize> = picked.into_iter().map(|(_, id)| id).collect();
-                let kept: VecDeque<usize> = kept.into_iter().map(|(_, id)| id).collect();
-                self.model[queue] = kept;
-                // The extracted queue is checked as a queue in its own right.
-                check_queue(
-                    &extracted,
-                    &picked.iter().copied().collect(),
-                    "extracted queue",
-                );
-                self.queues[into].append(&mut extracted);
-                assert!(
-                    extracted.is_empty(),
-                    "append left the extracted queue non-empty"
-                );
-                for &node in &picked {
-                    self.on[node] = Some(into);
-                }
-                self.model[into].extend(picked);
-            }
+            Op::Append { into, from } => self.append(into, from),
+            Op::ExtractIf { queue, into, rule } => self.extract_if(queue, into, rule),
             Op::Extend {
                 queue,
                 first,
                 count,
-            } => {
-                let queue = queue_of(queue);
-                let nodes = self.free_nodes(first, count);
-                let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
-                self.queues[queue].extend(tokens);
-                self.model[queue].extend(nodes);
-            }
+            } => self.extend(queue, first, count),
             Op::Collect {
                 queue,
                 first,
                 count,
-            } => {
-                let queue = queue_of(queue);
-                if self.model[queue].is_empty() {
-                    let nodes = self.free_nodes(first, count);
-                    let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
-                    self.queues[queue] = tokens.into_iter().collect();
-                    self.model[queue].extend(nodes);
-                }
-            }
-            Op::ExtractIfPanic { queue, at, rule } => {
-                let (queue, at) = (queue_of(queue), usize::from(at) % 8);
-                let before: Vec<usize> = self.model[queue].iter().copied().collect();
-                let mut visits = Vec::new();
-                let queue_under_test = &mut self.queues[queue];
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    queue_under_test.extract_if(|node| {
-                        let id = Self::id_of(node);
-                        let position = visits.len();
-                        visits.push(id);
-                        if position == at {
-                            // `resume_unwind` skips the panic hook, which under the fuzzer aborts.
-                            resume_unwind(Box::new(FilterPanic));
-                        }
-                        rule.picks(position, id)
-                    })
-                }));
-                // The nodes before position `at` were each picked or kept; from `at` on, none was
-                // touched. With no panic, `at` is past the end and the whole queue was walked.
-                let walked = if outcome.is_ok() { before.len() } else { at };
-                if let Err(payload) = &outcome {
-                    assert!(payload.is::<FilterPanic>(), "an unexpected panic payload");
-                }
-                let visited = if outcome.is_ok() {
-                    before.len()
-                } else {
-                    at + 1
-                };
-                assert_eq!(visits, before[..visited], "extract_if visit order");
-                let mut kept: VecDeque<usize> = VecDeque::new();
-                for (position, &id) in before.iter().enumerate() {
-                    if position < walked && rule.picks(position, id) {
-                        // Picked: it left in the extracted queue, which is dropped here, so the
-                        // node is stranded.
-                        self.on[id] = None;
-                        self.stranded[id] = true;
-                    } else {
-                        kept.push_back(id);
-                    }
-                }
-                self.model[queue] = kept;
-                drop(outcome);
-            }
+            } => self.collect(queue, first, count),
+            Op::ExtractIfPanic { queue, at, rule } => self.extract_if_panic(queue, at, rule),
             Op::DropQueue { queue } => {
                 let queue = queue_of(queue);
                 // Assigning drops the old queue, nodes and all.
@@ -410,21 +299,150 @@ impl Harness {
                     self.stranded[id] = true;
                 }
             }
-            Op::DropToken { queue, node } => {
-                let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
-                if self.on[node].is_none() {
-                    // SAFETY: as in `mint`: boxed, live, on no queue, from the owning pointer. This
-                    // token is dropped unused, which leaves the node on no queue, so the next
-                    // `mint` is a fresh one for the same node.
-                    drop(unsafe { Unqueued::new(self.arena[node]) });
-                    let token = self.mint(queue, node);
-                    self.queues[queue].push_back(token);
-                    self.model[queue].push_back(node);
-                }
-            }
+            Op::DropToken { queue, node } => self.drop_token(queue, node),
         }
         self.probe_tails();
         self.check();
+    }
+
+    fn remove(&mut self, queue: u8, node: u8) {
+        let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
+        let expected = self.model[queue]
+            .iter()
+            .position(|&id| id == node)
+            .and_then(|index| self.model[queue].remove(index));
+        let victim = self.arena[node];
+        let got = self.queues[queue].remove(victim).map(|t| self.receive(t));
+        assert_eq!(got, expected, "remove of node {node} from queue {queue}");
+    }
+
+    fn append(&mut self, into: u8, from: u8) {
+        let (into, from) = (queue_of(into), queue_of(from));
+        if into != from {
+            let mut taken = core::mem::take(&mut self.queues[from]);
+            self.queues[into].append(&mut taken);
+            assert!(taken.is_empty(), "append left its source non-empty");
+            self.queues[from] = taken;
+            let moved: Vec<usize> = self.model[from].drain(..).collect();
+            for &node in &moved {
+                self.on[node] = Some(into);
+            }
+            self.model[into].extend(moved);
+        }
+    }
+
+    fn extract_if(&mut self, queue: u8, into: u8, rule: Rule) {
+        let (queue, into) = (queue_of(queue), queue_of(into));
+        let before: Vec<usize> = self.model[queue].iter().copied().collect();
+        let mut visits = Vec::new();
+        let mut extracted = self.queues[queue].extract_if(|node| {
+            let id = Self::id_of(node);
+            let position = visits.len();
+            visits.push(id);
+            rule.picks(position, id)
+        });
+        assert_eq!(
+            visits, before,
+            "extract_if must visit each node once, in order"
+        );
+        let (picked, kept): (Vec<_>, Vec<_>) = before
+            .iter()
+            .copied()
+            .enumerate()
+            .partition(|&(position, id)| rule.picks(position, id));
+        let picked: Vec<usize> = picked.into_iter().map(|(_, id)| id).collect();
+        let kept: VecDeque<usize> = kept.into_iter().map(|(_, id)| id).collect();
+        self.model[queue] = kept;
+        // The extracted queue is checked as a queue in its own right.
+        check_queue(
+            &extracted,
+            &picked.iter().copied().collect(),
+            "extracted queue",
+        );
+        self.queues[into].append(&mut extracted);
+        assert!(
+            extracted.is_empty(),
+            "append left the extracted queue non-empty"
+        );
+        for &node in &picked {
+            self.on[node] = Some(into);
+        }
+        self.model[into].extend(picked);
+    }
+
+    fn extend(&mut self, queue: u8, first: u8, count: u8) {
+        let queue = queue_of(queue);
+        let nodes = self.free_nodes(first, count);
+        let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
+        self.queues[queue].extend(tokens);
+        self.model[queue].extend(nodes);
+    }
+
+    fn collect(&mut self, queue: u8, first: u8, count: u8) {
+        let queue = queue_of(queue);
+        if self.model[queue].is_empty() {
+            let nodes = self.free_nodes(first, count);
+            let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
+            self.queues[queue] = tokens.into_iter().collect();
+            self.model[queue].extend(nodes);
+        }
+    }
+
+    fn extract_if_panic(&mut self, queue: u8, at: u8, rule: Rule) {
+        let (queue, at) = (queue_of(queue), usize::from(at) % 8);
+        let before: Vec<usize> = self.model[queue].iter().copied().collect();
+        let mut visits = Vec::new();
+        let queue_under_test = &mut self.queues[queue];
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            queue_under_test.extract_if(|node| {
+                let id = Self::id_of(node);
+                let position = visits.len();
+                visits.push(id);
+                if position == at {
+                    // `resume_unwind` skips the panic hook, which under the fuzzer aborts.
+                    resume_unwind(Box::new(FilterPanic));
+                }
+                rule.picks(position, id)
+            })
+        }));
+        // The nodes before position `at` were each picked or kept; from `at` on, none was
+        // touched. With no panic, `at` is past the end and the whole queue was walked.
+        let walked = if outcome.is_ok() { before.len() } else { at };
+        if let Err(payload) = &outcome {
+            assert!(payload.is::<FilterPanic>(), "an unexpected panic payload");
+        }
+        let visited = if outcome.is_ok() {
+            before.len()
+        } else {
+            at + 1
+        };
+        assert_eq!(visits, before[..visited], "extract_if visit order");
+        let mut kept: VecDeque<usize> = VecDeque::new();
+        for (position, &id) in before.iter().enumerate() {
+            if position < walked && rule.picks(position, id) {
+                // Picked: it left in the extracted queue, which is dropped here, so the
+                // node is stranded.
+                self.on[id] = None;
+                self.stranded[id] = true;
+            } else {
+                kept.push_back(id);
+            }
+        }
+        self.model[queue] = kept;
+        drop(outcome);
+    }
+
+    fn drop_token(&mut self, queue: u8, node: u8) {
+        let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
+        if self.on[node].is_none() {
+            // SAFETY: as in `mint`: boxed, live, on no queue, from the owning pointer. This
+            // token is dropped unused, which leaves the node on no queue, so the next
+            // `mint` is a fresh one for the same node.
+            drop(unsafe { Unqueued::new(self.arena[node]) });
+            let token = self.mint(queue, node);
+            self.queues[queue].push_back(token);
+            self.model[queue].push_back(node);
+        }
     }
 
     /// The tail is where the next push lands. For each queue, if a node is on no queue, push it,
