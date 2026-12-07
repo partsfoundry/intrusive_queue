@@ -16,7 +16,13 @@ red.
 
 ## EXAMPLES
 
-A run queue: threads leave in the order they arrived.
+Add the crate to a project:
+
+```sh
+cargo add intrusive_queue
+```
+
+Then, a run queue: threads leave in the order they arrived.
 
 ```rust
 use core::ptr::NonNull;
