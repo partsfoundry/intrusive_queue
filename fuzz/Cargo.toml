@@ -1,0 +1,32 @@
+# The cargo-fuzz target, in a workspace of its own so that `cargo build` and `cargo test` at the
+# root never build it. It needs nightly: `cargo +nightly fuzz run differential`.
+
+[package]
+name = "intrusive_queue-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+
+[dependencies.intrusive_queue]
+path = ".."
+
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
+
+
+[workspace]
+
+[lints.rust]
+# `cfg(fuzzing)` is set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

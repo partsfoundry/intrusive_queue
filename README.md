@@ -79,6 +79,23 @@ that a caller kept a node alive or minted its token from the owning pointer. Mir
 aliasing side through the tests, and the repository's weekly workflow runs it; see
 [Running Miri](#running-miri).
 
+## What is fuzzed
+
+One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
+models with the same sequence of operations and checks that they agree after every step: push, pop,
+`remove` (of a node on the queue, on another queue, on none, and of a pointer that names no node),
+`append`, `extract_if` with a fuzzer-chosen predicate, `extend` and `collect`. Each step compares
+order, length, front and the walk, and checks that a node that leaves a queue carries a clear link.
+The harness owns a fixed arena of boxed nodes and pushes only a node its model says is on no queue,
+so a failure is a bug in the crate. The same harness runs as a host test, `tests/differential.rs`,
+so Miri checks the aliasing rules over the same operations.
+
+```sh
+cargo +nightly fuzz run differential fuzz/corpus/differential fuzz/seeds/differential
+```
+
+The crate has `unsafe`, so the weekly fuzz workflow stays off for it: crash inputs are public.
+
 ## The caller's contract
 
 A node carries a `Link` field and implements `Node`, an `unsafe` trait whose one method projects
@@ -195,8 +212,9 @@ cargo +nightly miri test
 MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test
 ```
 
-Each takes a few seconds. A pass prints two `test result: ok.` lines, not three: under Miri,
-rustdoc counts the `compile_fail` doctests with the others.
+The unit tests take a few seconds; the differential test adds about a minute under Miri. A pass
+prints three `test result: ok.` lines (the unit tests, the differential test and the doctests),
+not four: under Miri, rustdoc counts the `compile_fail` doctests with the others.
 
 ## BUGS
 

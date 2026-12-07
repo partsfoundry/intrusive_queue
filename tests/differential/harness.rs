@@ -1,0 +1,434 @@
+//! The differential harness: a sequence of operations drives real [`Queue`]s and `VecDeque`
+//! models in step, and after every step the two must agree on order, length, front and the walk.
+//!
+//! The fuzz target (`fuzz/fuzz_targets/differential.rs`) and the host test (`tests/differential.rs`,
+//! which runs under Miri) include this one file, so both run the same code.
+//!
+//! The harness keeps its own side of the caller's contract, so that a failure means a bug in the
+//! crate and not in the harness:
+//!
+//! - Every node is boxed once, up front, and its pointer is the one `Box::into_raw` returned. Every
+//!   token and every read derives from it, and the boxes are freed only when the harness drops,
+//!   after the last queue operation.
+//! - The model records which queue each node is on. A token is minted only for a node the model
+//!   says is on no queue, and only once a pop, a remove or an extract has handed the previous
+//!   token back (rule 1).
+//! - No reference to a node is ever formed. Reads go through raw pointers, between queue
+//!   operations (rule 3).
+//!
+//! A popped, removed or extracted node must leave with a clear link. The harness reads that link
+//! through a raw pointer, which the `Link` layout allows (one pointer wide, `None` as null).
+
+#![allow(dead_code)]
+
+use core::ptr::NonNull;
+use intrusive_queue::{Link, Node, Queue, Unqueued};
+use std::collections::VecDeque;
+
+/// How many nodes the arena holds. More than a few queues need, so a queue can grow long and many
+/// nodes can be off every queue at once.
+pub const NODES: usize = 12;
+
+/// How many queues the harness drives.
+pub const QUEUES: usize = 3;
+
+/// The arena's node type: a link and the id the model tracks.
+pub struct Item {
+    link: Link<Item>,
+    id: usize,
+}
+
+// SAFETY: `link` projects to the `link` field by `&raw mut`, forms no reference and does nothing
+// else, which is the whole of the `Node` contract.
+unsafe impl Node for Item {
+    unsafe fn link(this: NonNull<Self>) -> NonNull<Link<Self>> {
+        // SAFETY: `this` is a live node (the caller's promise), and a field of a non-null pointer
+        // to a live value is non-null.
+        unsafe { NonNull::new_unchecked(&raw mut (*this.as_ptr()).link) }
+    }
+}
+
+/// Which nodes an `extract_if` takes.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(fuzzing, derive(arbitrary::Arbitrary))]
+pub enum Rule {
+    /// Every node.
+    All,
+    /// No node.
+    Nothing,
+    /// The node at queue position `p` when bit `p % 16` is set.
+    Position(u16),
+    /// The node with id `i` when bit `i % 16` is set.
+    Id(u16),
+}
+
+impl Rule {
+    fn picks(self, position: usize, id: usize) -> bool {
+        match self {
+            Rule::All => true,
+            Rule::Nothing => false,
+            Rule::Position(mask) => mask >> (position % 16) & 1 == 1,
+            Rule::Id(mask) => mask >> (id % 16) & 1 == 1,
+        }
+    }
+}
+
+/// One step. Every index is taken modulo its range, so any bytes make a valid step.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(fuzzing, derive(arbitrary::Arbitrary))]
+pub enum Op {
+    /// Push a node onto a queue, if the model says the node is on no queue; otherwise nothing.
+    PushBack { queue: u8, node: u8 },
+    /// Pop the front of a queue.
+    PopFront { queue: u8 },
+    /// Remove a node from a queue: the node may be on that queue, on another, or on none.
+    Remove { queue: u8, node: u8 },
+    /// Remove a pointer that names no arena node, which `remove` promises only to compare.
+    RemoveForeign { queue: u8 },
+    /// Append one queue to another (a no-op when they are the same queue).
+    Append { into: u8, from: u8 },
+    /// Extract the nodes `rule` picks from a queue, check the extracted queue, and append it to
+    /// another queue (the same one, to rotate).
+    ExtractIf { queue: u8, into: u8, rule: Rule },
+    /// Extend a queue with up to `count` nodes that are on no queue, starting the search at `first`.
+    Extend { queue: u8, first: u8, count: u8 },
+    /// Replace an empty queue with one collected from up to `count` nodes that are on no queue.
+    Collect { queue: u8, first: u8, count: u8 },
+}
+
+impl Op {
+    /// A step made from random words, for tests that have no fuzzer to choose one.
+    pub fn from_word(word: u64) -> Op {
+        let byte = |shift: u32| (word >> shift) as u8;
+        let (queue, other, node) = (byte(8), byte(16), byte(24));
+        let mask = (word >> 32) as u16;
+        match byte(0) % 16 {
+            0..=4 => Op::PushBack { queue, node },
+            5..=7 => Op::PopFront { queue },
+            8 | 9 => Op::Remove { queue, node },
+            10 => Op::RemoveForeign { queue },
+            11 | 12 => Op::Append {
+                into: queue,
+                from: other,
+            },
+            13 => Op::ExtractIf {
+                queue,
+                into: other,
+                rule: match (word >> 48) % 4 {
+                    0 => Rule::All,
+                    1 => Rule::Nothing,
+                    2 => Rule::Position(mask),
+                    _ => Rule::Id(mask),
+                },
+            },
+            14 => Op::Extend {
+                queue,
+                first: node,
+                count: other % 6,
+            },
+            _ => Op::Collect {
+                queue,
+                first: node,
+                count: other % 6,
+            },
+        }
+    }
+}
+
+/// The queues under test, their models, and the arena.
+pub struct Harness {
+    arena: Vec<NonNull<Item>>,
+    queues: [Queue<Item>; QUEUES],
+    model: [VecDeque<usize>; QUEUES],
+    /// The queue each node is on, by the model.
+    on: [Option<usize>; NODES],
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        assert_eq!(
+            size_of::<Link<Item>>(),
+            size_of::<Option<NonNull<Item>>>(),
+            "the link-clear check reads the link as one optional pointer"
+        );
+        let arena = (0..NODES)
+            .map(|id| {
+                let node = Box::new(Item {
+                    link: Link::new(),
+                    id,
+                });
+                NonNull::new(Box::into_raw(node)).expect("Box::into_raw is never null")
+            })
+            .collect();
+        Self {
+            arena,
+            queues: [const { Queue::new() }; QUEUES],
+            model: [const { VecDeque::new() }; QUEUES],
+            on: [None; NODES],
+        }
+    }
+
+    /// The id stored in a node, read through its pointer.
+    fn id_of(pointer: NonNull<Item>) -> usize {
+        // SAFETY: every pointer the queues yield names an arena node, live until the harness
+        // drops, and this read happens between queue operations (rule 3).
+        unsafe { (*pointer.as_ptr()).id }
+    }
+
+    /// Whether the node's link holds no pointer.
+    fn link_is_clear(pointer: NonNull<Item>) -> bool {
+        // SAFETY: the node is live; `link` projects without a reference, and `Link<Item>` is one
+        // optional pointer wide (asserted in `new`), so reading it as one is a plain typed read
+        // between queue operations (rule 3).
+        unsafe {
+            let link = Item::link(pointer);
+            core::ptr::read(link.as_ptr().cast::<Option<NonNull<Item>>>()).is_none()
+        }
+    }
+
+    /// A token for a node the model says is on no queue, and the model's note that it is now on
+    /// `queue`.
+    fn mint(&mut self, queue: usize, node: usize) -> Unqueued<Item> {
+        assert!(
+            self.on[node].is_none(),
+            "harness bug: minting for a queued node"
+        );
+        self.on[node] = Some(queue);
+        // SAFETY: the node is boxed and live until the harness drops; the model says it is on no
+        // queue and the previous token, if any, was handed back and dropped; the pointer is the
+        // one `Box::into_raw` returned; the harness forms no reference to it.
+        unsafe { Unqueued::new(self.arena[node]) }
+    }
+
+    /// Take a token back: the node is on no queue, and its link must be clear.
+    fn receive(&mut self, token: Unqueued<Item>) -> usize {
+        let id = Self::id_of(token.as_non_null());
+        assert!(
+            Self::link_is_clear(token.as_non_null()),
+            "node {id} left a queue with a link still set"
+        );
+        self.on[id] = None;
+        id
+    }
+
+    /// Up to `count` nodes on no queue, scanning from `first`, in scan order.
+    fn free_nodes(&self, first: u8, count: u8) -> Vec<usize> {
+        (0..NODES)
+            .map(|offset| (usize::from(first) + offset) % NODES)
+            .filter(|&node| self.on[node].is_none())
+            .take(usize::from(count))
+            .collect()
+    }
+
+    /// Run one step, then check everything.
+    pub fn step(&mut self, op: Op) {
+        let queue_of = |index: u8| usize::from(index) % QUEUES;
+        match op {
+            Op::PushBack { queue, node } => {
+                let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
+                if self.on[node].is_none() {
+                    let token = self.mint(queue, node);
+                    self.queues[queue].push_back(token);
+                    self.model[queue].push_back(node);
+                }
+            }
+            Op::PopFront { queue } => {
+                let queue = queue_of(queue);
+                let expected = self.model[queue].pop_front();
+                let got = self.queues[queue].pop_front().map(|t| self.receive(t));
+                assert_eq!(got, expected, "pop_front on queue {queue}");
+            }
+            Op::Remove { queue, node } => {
+                let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
+                let expected = self.model[queue]
+                    .iter()
+                    .position(|&id| id == node)
+                    .and_then(|index| self.model[queue].remove(index));
+                let victim = self.arena[node];
+                let got = self.queues[queue].remove(victim).map(|t| self.receive(t));
+                assert_eq!(got, expected, "remove of node {node} from queue {queue}");
+            }
+            Op::RemoveForeign { queue } => {
+                let queue = queue_of(queue);
+                let got = self.queues[queue].remove(NonNull::dangling());
+                assert!(got.is_none(), "remove of a foreign pointer found a node");
+            }
+            Op::Append { into, from } => {
+                let (into, from) = (queue_of(into), queue_of(from));
+                if into != from {
+                    let mut taken = core::mem::take(&mut self.queues[from]);
+                    self.queues[into].append(&mut taken);
+                    assert!(taken.is_empty(), "append left its source non-empty");
+                    self.queues[from] = taken;
+                    let moved: Vec<usize> = self.model[from].drain(..).collect();
+                    for &node in &moved {
+                        self.on[node] = Some(into);
+                    }
+                    self.model[into].extend(moved);
+                }
+            }
+            Op::ExtractIf { queue, into, rule } => {
+                let (queue, into) = (queue_of(queue), queue_of(into));
+                let before: Vec<usize> = self.model[queue].iter().copied().collect();
+                let mut visits = Vec::new();
+                let mut extracted = self.queues[queue].extract_if(|node| {
+                    let id = Self::id_of(node);
+                    let position = visits.len();
+                    visits.push(id);
+                    rule.picks(position, id)
+                });
+                assert_eq!(
+                    visits, before,
+                    "extract_if must visit each node once, in order"
+                );
+                let (picked, kept): (Vec<_>, Vec<_>) = before
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .partition(|&(position, id)| rule.picks(position, id));
+                let picked: Vec<usize> = picked.into_iter().map(|(_, id)| id).collect();
+                let kept: VecDeque<usize> = kept.into_iter().map(|(_, id)| id).collect();
+                self.model[queue] = kept;
+                // The extracted queue is checked as a queue in its own right.
+                check_queue(
+                    &extracted,
+                    &picked.iter().copied().collect(),
+                    "extracted queue",
+                );
+                self.queues[into].append(&mut extracted);
+                assert!(
+                    extracted.is_empty(),
+                    "append left the extracted queue non-empty"
+                );
+                for &node in &picked {
+                    self.on[node] = Some(into);
+                }
+                self.model[into].extend(picked);
+            }
+            Op::Extend {
+                queue,
+                first,
+                count,
+            } => {
+                let queue = queue_of(queue);
+                let nodes = self.free_nodes(first, count);
+                let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
+                self.queues[queue].extend(tokens);
+                self.model[queue].extend(nodes);
+            }
+            Op::Collect {
+                queue,
+                first,
+                count,
+            } => {
+                let queue = queue_of(queue);
+                if self.model[queue].is_empty() {
+                    let nodes = self.free_nodes(first, count);
+                    let tokens: Vec<_> = nodes.iter().map(|&node| self.mint(queue, node)).collect();
+                    self.queues[queue] = tokens.into_iter().collect();
+                    self.model[queue].extend(nodes);
+                }
+            }
+        }
+        self.check();
+    }
+
+    /// Every queue agrees with its model, and every node on no queue has a clear link.
+    pub fn check(&self) {
+        for (index, (queue, model)) in self.queues.iter().zip(&self.model).enumerate() {
+            check_queue(queue, model, &format!("queue {index}"));
+            if let Some(&last) = model.back() {
+                assert!(
+                    Self::link_is_clear(self.arena[last]),
+                    "the tail of queue {index} has a link set"
+                );
+            }
+        }
+        for (node, on) in self.on.iter().enumerate() {
+            let listed = self.model.iter().filter(|m| m.contains(&node)).count();
+            assert_eq!(
+                listed,
+                usize::from(on.is_some()),
+                "harness bug: node {node} bookkeeping"
+            );
+            if on.is_none() {
+                assert!(
+                    Self::link_is_clear(self.arena[node]),
+                    "node {node} is on no queue but its link is set"
+                );
+            }
+        }
+    }
+
+    /// Run a whole sequence, then pop every queue empty against its model.
+    pub fn run(ops: &[Op]) {
+        let mut harness = Self::new();
+        for &op in ops {
+            harness.step(op);
+        }
+        for queue in 0..QUEUES {
+            while let Some(expected) = harness.model[queue].pop_front() {
+                let got = harness.queues[queue]
+                    .pop_front()
+                    .map(|t| harness.receive(t));
+                assert_eq!(got, Some(expected), "final drain of queue {queue}");
+            }
+            assert!(harness.queues[queue].pop_front().is_none());
+        }
+        harness.check();
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        for &node in &self.arena {
+            // SAFETY: each pointer came from `Box::into_raw` in `new` and is freed only here. A
+            // queue may still link some nodes, but queues have no `Drop` and nothing reads them
+            // again.
+            drop(unsafe { Box::from_raw(node.as_ptr()) });
+        }
+    }
+}
+
+/// One queue against its model: length, emptiness, front, the walk, its size hint, a clone of the
+/// walk and the `IntoIterator` form.
+fn check_queue(queue: &Queue<Item>, model: &VecDeque<usize>, what: &str) {
+    assert_eq!(queue.len(), model.len(), "{what}: len");
+    assert_eq!(queue.is_empty(), model.is_empty(), "{what}: is_empty");
+    assert_eq!(
+        queue.front().map(Harness::id_of),
+        model.front().copied(),
+        "{what}: front"
+    );
+    let walked: Vec<usize> = queue.iter().map(Harness::id_of).collect();
+    let expected: Vec<usize> = model.iter().copied().collect();
+    assert_eq!(walked, expected, "{what}: iter order");
+    let mut walk = queue.iter();
+    assert_eq!(walk.len(), model.len(), "{what}: iter len");
+    assert_eq!(
+        walk.size_hint(),
+        (model.len(), Some(model.len())),
+        "{what}: size_hint"
+    );
+    let first = walk.next();
+    assert_eq!(
+        first.map(Harness::id_of),
+        model.front().copied(),
+        "{what}: iter first"
+    );
+    let rest = walk.clone();
+    assert_eq!(
+        rest.len(),
+        model.len().saturating_sub(1),
+        "{what}: iter len after one"
+    );
+    assert_eq!(
+        rest.count(),
+        model.len().saturating_sub(1),
+        "{what}: cloned walk count"
+    );
+    assert_eq!(walk.by_ref().count(), model.len().saturating_sub(1));
+    assert!(walk.next().is_none(), "{what}: the walk is fused");
+    let into: Vec<usize> = IntoIterator::into_iter(queue).map(Harness::id_of).collect();
+    assert_eq!(into, expected, "{what}: into_iter order");
+}
