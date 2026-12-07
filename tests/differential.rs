@@ -175,21 +175,21 @@ fn random_sequences(seed: u64) {
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_a() {
+fn pseudo_random_sequences_agree_with_the_model_first_seed() {
     random_sequences(0x9e37_79b9_7f4a_7c15);
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_b() {
+fn pseudo_random_sequences_agree_with_the_model_second_seed() {
     random_sequences(0xd1b5_4a32_d192_ed03);
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_c() {
+fn pseudo_random_sequences_agree_with_the_model_third_seed() {
     random_sequences(0x8cb9_2ba7_2f3d_8dd7);
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_d() {
+fn pseudo_random_sequences_agree_with_the_model_fourth_seed() {
     random_sequences(0x1234_5678_9abc_def1);
 }
