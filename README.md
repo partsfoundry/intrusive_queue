@@ -79,6 +79,29 @@ that a caller kept a node alive or minted its token from the owning pointer. Mir
 aliasing side through the tests, and the repository's weekly workflow runs it; see
 [Running Miri](#running-miri).
 
+## What is fuzzed
+
+One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
+models with the same sequence of operations. They must agree after every step. The operations are
+push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate, and `remove`
+of a node on the queue, on another queue, on none, or of a pointer that names no node.
+
+Three more strand nodes and mint them again: an `extract_if` filter that panics, dropping a queue
+that still holds nodes, and dropping a token unused.
+
+Each step compares order, length, front and the walk. The walk is bounded, so a cyclic chain
+fails an assertion and does not hang. A node that leaves a queue must carry a clear link. A probe
+pushes a spare node and removes it again, which checks the tail. The harness owns a fixed arena of
+boxed nodes and pushes only a node its model says is on no queue, so a failure is a bug in the
+crate. The same harness runs as a host test, `tests/differential.rs`, so Miri checks the aliasing
+rules over the same harness, on a smaller sample.
+
+```sh
+cargo +nightly fuzz run differential fuzz/corpus/differential fuzz/seeds/differential
+```
+
+The crate has `unsafe`, so the weekly fuzz workflow stays off for it: crash inputs are public.
+
 ## The caller's contract
 
 A node carries a `Link` field and implements `Node`, an `unsafe` trait whose one method projects
@@ -195,8 +218,9 @@ cargo +nightly miri test
 MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test
 ```
 
-Each takes a few seconds. A pass prints two `test result: ok.` lines, not three: under Miri,
-rustdoc counts the `compile_fail` doctests with the others.
+The unit tests take a few seconds; the differential test adds about three minutes under Miri. A pass
+prints three `test result: ok.` lines (the unit tests, the differential test and the doctests),
+not four: under Miri, rustdoc counts the `compile_fail` doctests with the others.
 
 ## BUGS
 
