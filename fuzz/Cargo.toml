@@ -11,12 +11,13 @@ publish = false
 cargo-fuzz = true
 
 [package.metadata.cargo-machete]
-# Both are used by the shared harness, which lives outside this crate's own sources.
-ignored = ["arbitrary", "intrusive_queue"]
+# `intrusive_queue` is used by the shared harness, which lives outside this crate's own sources.
+ignored = ["intrusive_queue"]
 
 [dependencies]
-arbitrary = { version = "1", features = ["derive"] }
-libfuzzer-sys = "0.4"
+# `arbitrary-derive` makes libfuzzer-sys re-export `arbitrary` with its derive, so the harness
+# needs no dependency of its own for it.
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 
 [dependencies.intrusive_queue]
 path = ".."

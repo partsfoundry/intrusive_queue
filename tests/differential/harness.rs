@@ -22,8 +22,12 @@
 
 #![allow(dead_code)]
 
+// The derive's generated code names the crate `arbitrary`; the fuzz crate reaches it through
+// libfuzzer-sys, which re-exports it, so the host test needs no such dependency.
 use core::ptr::NonNull;
 use intrusive_queue::{Link, Node, Queue, Unqueued};
+#[cfg(fuzzing)]
+use libfuzzer_sys::arbitrary;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
