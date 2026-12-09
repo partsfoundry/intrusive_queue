@@ -16,10 +16,10 @@ red.
 
 ## EXAMPLES
 
-Add the crate to a project:
+The crate is not on crates.io. Add it from its pre-release tag:
 
-```sh
-cargo add intrusive_queue
+```toml
+intrusive_queue = { git = "https://github.com/partsfoundry/intrusive_queue", tag = "v0.1.0-pre.1" }
 ```
 
 Then, a run queue: threads leave in the order they arrived.

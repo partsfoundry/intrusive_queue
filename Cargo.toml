@@ -7,6 +7,7 @@ description = "An allocation-free intrusive first in, first out queue whose push
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/partsfoundry/intrusive_queue"
 readme = "README.md"
+include = ["src/**", "README.md", "CHANGELOG.md", "LICENSE-*"]
 keywords = ["no-std", "intrusive", "queue", "linked-list", "kani"]
 categories = ["no-std", "no-std::no-alloc", "data-structures"]
 documentation = "https://docs.rs/intrusive_queue"
