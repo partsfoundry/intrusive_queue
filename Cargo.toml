@@ -1,15 +1,17 @@
 [package]
 name = "intrusive_queue"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 edition = "2024"
 rust-version = "1.85"
 description = "An allocation-free intrusive first in, first out queue whose push takes a token that proves the node is on no other queue"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/partsfoundry/intrusive_queue"
 readme = "README.md"
+include = ["src/**", "README.md", "CHANGELOG.md", "LICENSE-*"]
 keywords = ["no-std", "intrusive", "queue", "linked-list", "kani"]
 categories = ["no-std", "no-std::no-alloc", "data-structures"]
 documentation = "https://docs.rs/intrusive_queue"
+publish = false     # set to true only in the release that publishes
 
 [dependencies]
 
