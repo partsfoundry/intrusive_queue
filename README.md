@@ -67,9 +67,9 @@ unsafe { drop((Box::from_raw(a.as_ptr()), Box::from_raw(b.as_ptr()))) };
 ## What is proven
 
 Six Kani harnesses in `src/lib.rs` drive the real `Queue` against a model of an array and two
-counters. After the steps they check, each also checks the link invariant: walking forward from
-the head, every node's backward pointer names the node before it, the walk ends at the tail, and
-it meets exactly as many nodes as the count.
+counters. Each also checks the link invariant: walking forward from the head, every node's
+backward pointer names the node before it, the walk ends at the tail, and it meets as many nodes
+as the count.
 
 - Any interleaving of pushes and pops is first in, first out and lossless. Over six symbolic steps
   and three nodes, the queue hands nodes back in push order. It agrees with the model on its length
@@ -95,9 +95,9 @@ aliasing side through the tests, and the repository's weekly workflow runs it; s
 
 One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
 models with the same sequence of operations. They must agree after every step. The operations are
-push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate, `remove`
-of a node on the queue, on another queue, on none, or of a pointer that names no node, and
-`remove_unchecked` of a node on the queue.
+push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate,
+`remove_unchecked` of a queued node, and `remove` of a node on the queue, on another queue, on
+none, or of a pointer that names no node.
 
 Three more strand nodes and mint them again: an `extract_if` filter that panics, dropping a queue
 that still holds nodes, and dropping a token unused.
@@ -123,9 +123,9 @@ from a pointer to the node to that field. The link keeps its pointer in an `Unsa
 private field, so the queue writes it without forming a reference to the rest of the node, and no
 caller can write it at all. One `unsafe` call, `Unqueued::new`, mints a node into an `Unqueued` token. `Queue::push_back` consumes the
 token and `Queue::pop_front` hands it back, as do `Queue::remove`, which takes one node from
-anywhere in the queue, `Queue::remove_unchecked`, which does the same in constant time for a node
-the caller promises is on the queue, and `Queue::extract_if`, which takes every node a filter
-picks.
+anywhere in the queue, and `Queue::extract_if`, which takes every node a filter picks.
+`Queue::remove_unchecked` hands back the token of a node the caller promises is on the queue, in
+constant time.
 `Queue::append` moves every node of one queue to the back of another, and `Queue::front` names the
 oldest node without taking it.
 `Queue::iter` walks the queued nodes oldest first and yields each as a `NonNull`, which the caller
@@ -186,7 +186,7 @@ the Rust toolchain Kani pins, so it needs network access. Then run every harness
 cargo kani
 ```
 
-The six harnesses take about two minutes of wall time (111 seconds) and peak near 1.2 gigabytes
+The six harnesses take about six minutes of wall time (368 seconds) and peak near 2.6 gigabytes
 of memory, as `/usr/bin/time` measured `cargo kani` on a Linux x86_64 host with other work running.
 To run one harness, give its full path, because `--exact` refuses a bare name:
 
