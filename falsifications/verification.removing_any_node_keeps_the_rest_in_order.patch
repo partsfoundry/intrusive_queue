@@ -13,7 +13,7 @@ is lost, which Kani prints as `lost a node`.
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -689,7 +689,7 @@
+@@ -679,7 +679,7 @@
              }
              match next {
                  Some(next) => write_prev(next, prev),

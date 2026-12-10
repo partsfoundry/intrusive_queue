@@ -12,7 +12,7 @@ the forward walk`, whenever the victim was not the tail.
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -688,7 +688,7 @@
+@@ -678,7 +678,7 @@
                  None => self.head = next,
              }
              match next {

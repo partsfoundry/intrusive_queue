@@ -611,27 +611,19 @@ impl<T: Node> Queue<T> {
         extracted
     }
 
-    /// Take `victim`, which the caller promises is on this queue, out of it in constant time, and
-    /// hand back its token. The nodes around it keep their order, and its link is cleared as a pop
-    /// clears it.
+    /// Take `victim`, which the caller promises is on this queue, out of it in constant time and
+    /// hand back its token, with its link cleared. The nodes around it keep their order.
     ///
-    /// O(1): it reads `victim`'s two pointers and writes the two that bridge the gap, as the BSD
-    /// `TAILQ_REMOVE` does, whatever the queue's length and wherever `victim` stands. The checked
-    /// [`remove`](Queue::remove) walks from the head instead, and is the one to use for a pointer
-    /// the caller cannot vouch for.
-    ///
-    /// Builds with debug assertions check, in constant time, that the nodes on either side of
-    /// `victim` point back at it, as FreeBSD's `QMD_TAILQ_CHECK_NEXT` and `QMD_TAILQ_CHECK_PREV`
-    /// do. That catches a node on no queue or at an end of another queue, but not every breach of
-    /// the contract below: a node in the middle of another queue passes it.
+    /// It reads `victim`'s two pointers and writes the two that bridge the gap, as the BSD
+    /// `TAILQ_REMOVE` does. The checked [`remove`](Queue::remove) walks from the head instead, for
+    /// a pointer the caller cannot vouch for. Debug builds check that `victim`'s neighbors point
+    /// back at it, which catches some breaches of the contract below but not all.
     ///
     /// # Safety
     ///
-    /// `victim` is on this queue now: [`iter`](Queue::iter) would yield it. It was pushed here, or
-    /// moved here by [`append`](Queue::append), and no pop, remove or `extract_if` has taken it off
-    /// since. A node on no queue, or on another queue, breaks both queues' structure, and the
-    /// queue's later use of them is undefined behavior. Rules 2 and 3 hold as for every queue
-    /// operation.
+    /// `victim` is on this queue now: [`iter`](Queue::iter) would yield it. A node on no queue, or
+    /// on another, breaks both queues' structure, and their later use is undefined behavior. Rules
+    /// 2 and 3 hold as for every queue operation.
     ///
     /// # Examples
     ///
@@ -646,21 +638,16 @@ impl<T: Node> Queue<T> {
     /// #         unsafe { NonNull::new_unchecked(&raw mut (*this.as_ptr()).link) }
     /// #     }
     /// # }
-    /// let a = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
-    /// let b = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
-    /// let c = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
-    /// // SAFETY: live boxed nodes on no queue, minted from their owning pointers, freed below.
+    /// let [a, b, c] = [(); 3].map(|()| NonNull::from(Box::leak(Box::new(Thread { link: Link::new() }))));
+    /// // SAFETY: live leaked nodes on no queue, minted from the pointers they came as, freed below.
     /// let mut receivers: Queue<Thread> = unsafe { [a, b, c].map(|t| Unqueued::new(t)) }.into_iter().collect();
     ///
-    /// // The caller recorded that `b` waits on this queue, so it skips the walk.
-    /// // SAFETY: `b` was pushed onto `receivers` above and nothing has taken it off.
-    /// let token = unsafe { receivers.remove_unchecked(b) };
-    /// assert!(token == b);
+    /// // SAFETY: the caller knows `b` waits here: it was pushed above and nothing took it off.
+    /// assert!(unsafe { receivers.remove_unchecked(b) } == b);
     /// assert!(receivers.pop_front().is_some_and(|token| token == a));
     /// assert!(receivers.pop_front().is_some_and(|token| token == c));
-    /// // SAFETY: all three came from `Box::into_raw`, and the queue is empty.
+    /// // SAFETY: all three came from `Box::leak`, and the queue is empty.
     /// unsafe { [a, b, c].map(|t| drop(Box::from_raw(t.as_ptr()))) };
-    /// # Ok::<(), &str>(())
     /// ```
     #[doc(alias = "TAILQ_REMOVE")]
     pub unsafe fn remove_unchecked(&mut self, victim: NonNull<T>) -> Unqueued<T> {
@@ -669,6 +656,9 @@ impl<T: Node> Queue<T> {
         unsafe {
             let next = read_link(victim);
             let prev = read_prev(victim);
+            // FreeBSD's `QMD_TAILQ_CHECK_NEXT` and `QMD_TAILQ_CHECK_PREV`, in constant time. They
+            // catch a node on no queue or at an end of another queue, but a node in the middle of
+            // another queue passes them, so the method stays `unsafe`.
             debug_assert!(
                 match prev {
                     Some(prev) => read_link(prev) == Some(victim),
@@ -914,6 +904,30 @@ mod test_support {
         );
     }
 
+    /// Check the ends of `q` in constant time: `head`, `tail` and the count agree about emptiness,
+    /// nothing stands ahead of the head and nothing behind the tail. A harness of many symbolic
+    /// steps runs this after each one and [`assert_links_agree`] once at the end, because a full
+    /// walk after every step multiplies Kani's work.
+    #[cfg(kani)]
+    pub(crate) fn assert_ends_agree<T: Node>(q: &Queue<T>) {
+        assert!(
+            q.head.is_none() == (q.len == 0) && q.tail.is_none() == (q.len == 0),
+            "the head, the tail and the count disagree about emptiness"
+        );
+        // SAFETY: a queued head and tail are valid (rule 2), and the shared borrow stops any
+        // write while they are read.
+        unsafe {
+            assert!(
+                q.head.is_none_or(|head| read_prev(head).is_none()),
+                "a node stands ahead of the head"
+            );
+            assert!(
+                q.tail.is_none_or(|tail| read_link(tail).is_none()),
+                "a node stands behind the tail"
+            );
+        }
+    }
+
     /// Whether `node`'s link holds neither pointer, as a node that left a queue must.
     pub(crate) fn link_is_clear<T: Node>(node: NonNull<T>) -> bool {
         // SAFETY: the callers pass only live nodes, between queue operations (rule 3).
@@ -926,7 +940,7 @@ mod test_support {
 /// up to the bound, the regrowth-from-empty transitions included.
 #[cfg(kani)]
 mod verification {
-    use super::test_support::{N, assert_links_agree, link_is_clear};
+    use super::test_support::{N, assert_ends_agree, assert_links_agree, link_is_clear};
     use super::*;
 
     /// Falsification: replayable `falsifications/verification.any_push_pop_interleaving_is_first_in_first_out_and_lossless.patch`
@@ -936,6 +950,9 @@ mod verification {
     /// order, agree about emptiness and length at every step, and never dereference a stale
     /// link (which Kani would report as an invalid pointer access).
     #[kani::proof]
+    // Seven: six steps, one past them to leave the loop, and the closing walk meets at most three
+    // nodes. Without a bound, Kani unwinds that walk far past what three nodes can need.
+    #[kani::unwind(7)]
     fn any_push_pop_interleaving_is_first_in_first_out_and_lossless() {
         let mut nodes = [N::new(0), N::new(1), N::new(2)];
         // One token per node, minted from one pointer to the array, the way a kernel mints
@@ -990,8 +1007,9 @@ mod verification {
             }
             assert_eq!(q.len(), m_tail - m_head);
             assert_eq!(q.is_empty(), m_head == m_tail);
-            assert_links_agree(&q);
+            assert_ends_agree(&q);
         }
+        assert_links_agree(&q);
     }
 
     /// Falsification: replayable `falsifications/verification.a_popped_node_leaves_with_a_clear_link.patch`

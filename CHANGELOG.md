@@ -3,6 +3,14 @@
 Dates are UTC. One line per release, what changed and why, so a reader of the diff has the
 sentence beside it.
 
+## Unreleased
+
+- `Queue::remove_unchecked` takes a node the caller promises is on the queue out of it in constant
+  time, as the BSD `TAILQ_REMOVE` does, for a caller that cannot afford the checked `remove`'s walk
+  from the head. `remove` stays for a pointer the caller cannot vouch for.
+- `Link` carries a pointer to the node ahead as well as the node behind, so it is two pointers wide
+  instead of one. That pointer is what makes the constant-time removal possible.
+
 ## 0.1.0-pre.1
 
 - First version.

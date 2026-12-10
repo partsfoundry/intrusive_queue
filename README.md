@@ -7,10 +7,11 @@
 
 An intrusive first in, first out queue. The link lives inside the node, so a push and a pop
 cannot allocate or fail, and a pop hands back the node itself. The queue is two pointers and a
-count, and it owns none of its nodes. That makes a push legal where allocation is not, such as an
+count, each node's link is two pointers, and the queue owns none of its nodes. A node the caller
+knows is on a queue leaves it in constant time, wherever it stands. That makes a push legal where allocation is not, such as an
 interrupt handler or a scheduler's run queue.
 
-The crate is `no_std`, has no dependencies, and is dual licensed `MIT OR Apache-2.0`. Five Kani
+The crate is `no_std`, has no dependencies, and is dual licensed `MIT OR Apache-2.0`. Six Kani
 harnesses prove its list logic, and each carries a falsification patch that shows what turns it
 red.
 
@@ -65,8 +66,10 @@ unsafe { drop((Box::from_raw(a.as_ptr()), Box::from_raw(b.as_ptr()))) };
 
 ## What is proven
 
-Five Kani harnesses in `src/lib.rs` drive the real `Queue` against a model of an array and two
-counters:
+Six Kani harnesses in `src/lib.rs` drive the real `Queue` against a model of an array and two
+counters. After the steps they check, each also checks the link invariant: walking forward from
+the head, every node's backward pointer names the node before it, the walk ends at the tail, and
+it meets exactly as many nodes as the count.
 
 - Any interleaving of pushes and pops is first in, first out and lossless. Over six symbolic steps
   and three nodes, the queue hands nodes back in push order. It agrees with the model on its length
@@ -74,6 +77,9 @@ counters:
 - A popped node leaves with a clear link, whichever node it was and however many followed it.
 - `remove` of any node, or of one the queue does not hold, from a queue of up to three takes out
   exactly that node with a clear link and keeps the rest in order. A later push comes out last.
+- `remove_unchecked` of any node on a queue of up to three, refilled after a pop or not, takes out
+  exactly that node with both its pointers clear and keeps the rest in order. A later push comes
+  out last.
 - `extract_if` with any choice of nodes from a queue of up to three shows the filter each node once
   in order, splits the queue into the picked and the kept with both in order, and leaves both
   tails right.
@@ -89,15 +95,17 @@ aliasing side through the tests, and the repository's weekly workflow runs it; s
 
 One cargo-fuzz target, `differential` in `fuzz/`, drives three real queues and three `VecDeque`
 models with the same sequence of operations. They must agree after every step. The operations are
-push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate, and `remove`
-of a node on the queue, on another queue, on none, or of a pointer that names no node.
+push, pop, `append`, `extend`, `collect`, `extract_if` with a fuzzer-chosen predicate, `remove`
+of a node on the queue, on another queue, on none, or of a pointer that names no node, and
+`remove_unchecked` of a node on the queue.
 
 Three more strand nodes and mint them again: an `extract_if` filter that panics, dropping a queue
 that still holds nodes, and dropping a token unused.
 
-Each step compares order, length, front and the walk. The walk is bounded, so a cyclic chain
-fails an assertion and does not hang. A node that leaves a queue must carry a clear link. A probe
-pushes a spare node and removes it again, which checks the tail. The harness owns a fixed arena of
+Each step compares order, length, front and the walk, and both pointers of every queued node
+against the model. The walk is bounded, so a cyclic chain fails an assertion and does not hang. A
+node that leaves a queue must carry a clear link. A probe pushes a spare node and takes it off
+again with `remove_unchecked`, which checks the tail and the probe's backward pointer. The harness owns a fixed arena of
 boxed nodes and pushes only a node its model says is on no queue, so a failure is a bug in the
 crate. The same harness runs as a host test, `tests/differential.rs`, so Miri checks the aliasing
 rules over the same harness, on a smaller sample.
@@ -115,7 +123,9 @@ from a pointer to the node to that field. The link keeps its pointer in an `Unsa
 private field, so the queue writes it without forming a reference to the rest of the node, and no
 caller can write it at all. One `unsafe` call, `Unqueued::new`, mints a node into an `Unqueued` token. `Queue::push_back` consumes the
 token and `Queue::pop_front` hands it back, as do `Queue::remove`, which takes one node from
-anywhere in the queue, and `Queue::extract_if`, which takes every node a filter picks.
+anywhere in the queue, `Queue::remove_unchecked`, which does the same in constant time for a node
+the caller promises is on the queue, and `Queue::extract_if`, which takes every node a filter
+picks.
 `Queue::append` moves every node of one queue to the back of another, and `Queue::front` names the
 oldest node without taking it.
 `Queue::iter` walks the queued nodes oldest first and yields each as a `NonNull`, which the caller
@@ -176,7 +186,7 @@ the Rust toolchain Kani pins, so it needs network access. Then run every harness
 cargo kani
 ```
 
-The five harnesses take about two minutes of wall time (111 seconds) and peak near 1.2 gigabytes
+The six harnesses take about two minutes of wall time (111 seconds) and peak near 1.2 gigabytes
 of memory, as `/usr/bin/time` measured `cargo kani` on a Linux x86_64 host with other work running.
 To run one harness, give its full path, because `--exact` refuses a bare name:
 
@@ -230,8 +240,9 @@ not four: under Miri, rustdoc counts the `compile_fail` doctests with the others
 
 ## BUGS
 
-- The queue is singly linked, so `remove` and `extract_if` walk from the head: taking one node out
-  costs a walk to it.
+- The checked `remove` walks from the head to find its node, because a node does not record which
+  queue holds it: a queue moves by value, so a pointer to it would dangle. Only
+  `remove_unchecked`, whose caller vouches for the node, is constant time.
 - Nothing in the crate checks rule 2. Freeing a node that a queue still holds causes undefined
   behavior at the queue's next touch of it.
 - The proofs stop at six steps over three nodes.

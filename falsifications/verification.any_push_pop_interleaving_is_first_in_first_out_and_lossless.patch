@@ -5,8 +5,8 @@ tidying, because `head` is what `is_empty` and `pop_front` consult and it is alr
 nothing goes wrong until the queue is emptied and then pushed to again, which no single-push
 test does.
 
-Expected to fail: the harness's link check after the pop that empties the queue,
-`the tail is not the last node the walk meets`, on the sequence push, pop. Without that check the
+Expected to fail: the harness's check of the ends after the pop that empties the queue,
+`the head, the tail and the count disagree about emptiness`, on the sequence push, pop. Without that check the
 harness still fails one push later: the stale tail takes the `Some` arm of the push, so the new
 node is linked behind a node that has already left the queue and `head` stays `None`, and the
 queue reports itself empty while holding a node, which is lost. In a scheduler, that node is a
