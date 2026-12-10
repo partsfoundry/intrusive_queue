@@ -1596,6 +1596,36 @@ mod tests {
         }
     }
 
+    /// The link check the proofs lean on refuses a queue whose backward pointer is wrong, so a
+    /// harness that calls it cannot pass by checking nothing.
+    #[test]
+    #[should_panic(expected = "a backward pointer disagrees with the forward walk")]
+    fn the_link_check_refuses_a_broken_backward_pointer() {
+        use super::test_support::assert_links_agree;
+        let (mut a, mut b) = (node(0), node(1));
+        let mut q: Queue<N> = Queue::new();
+        q.push_back(token(&mut a));
+        q.push_back(token(&mut b));
+        // SAFETY: `b` is live, and nothing reads or writes its link while this runs (rule 3).
+        unsafe { write_prev(b.0, None) };
+        assert_links_agree(&q);
+    }
+
+    /// A queued node's link is not clear, whichever of its two pointers it holds: the head holds
+    /// only the forward one, the tail only the backward one.
+    #[test]
+    fn a_queued_node_at_either_end_is_not_clear() {
+        use super::test_support::link_is_clear;
+        let (mut a, mut b) = (node(0), node(1));
+        let mut q: Queue<N> = Queue::new();
+        q.push_back(token(&mut a));
+        q.push_back(token(&mut b));
+        assert!(!link_is_clear(a.0));
+        assert!(!link_is_clear(b.0));
+        assert_eq!(drain(&mut q), vec![0, 1]);
+        assert!(link_is_clear(a.0) && link_is_clear(b.0));
+    }
+
     /// The link is two pointers and no more: the backward pointer is the whole of its cost.
     #[test]
     fn a_link_is_two_pointers_wide() {
