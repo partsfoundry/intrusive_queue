@@ -18,7 +18,9 @@
 //!   operations (rule 3).
 //!
 //! A popped, removed or extracted node must leave with a clear link. The harness reads that link
-//! through a raw pointer, which the `Link` layout allows (one pointer wide, `None` as null).
+//! through a raw pointer, which the `Link` layout allows (two optional pointers, the forward one
+//! first, `None` as null). The same read checks both pointers of every queued node against the
+//! model: the forward one names the node behind it, and the backward one the node ahead.
 
 #![allow(dead_code)]
 
@@ -87,7 +89,9 @@ pub enum Operation {
     PushBack { queue: u8, node: u8 },
     /// Pop the front of a queue.
     PopFront { queue: u8 },
-    /// Remove a node from a queue: the node may be on that queue, on another, or on none.
+    /// Remove a node from a queue: the node may be on that queue, on another, or on none. When the
+    /// model says the node is on that queue and `node`'s high bit is set, the step takes the
+    /// constant-time `remove_unchecked` instead of the checked walk.
     Remove { queue: u8, node: u8 },
     /// Remove a pointer that names no arena node, which `remove` promises only to compare.
     RemoveForeign { queue: u8 },
@@ -183,8 +187,8 @@ impl Harness {
     pub fn new() -> Self {
         assert_eq!(
             size_of::<Link<Item>>(),
-            size_of::<Option<NonNull<Item>>>(),
-            "the link-clear check reads the link as one optional pointer"
+            size_of::<[Option<NonNull<Item>>; 2]>(),
+            "the link-clear check reads the link as two optional pointers"
         );
         let arena = (0..NODES)
             .map(|id| {
@@ -211,15 +215,17 @@ impl Harness {
         unsafe { (*pointer.as_ptr()).id }
     }
 
-    /// Whether the node's link holds no pointer.
+    /// The node's two pointers, forward then backward.
+    fn pointers_of(pointer: NonNull<Item>) -> [Option<NonNull<Item>>; 2] {
+        // SAFETY: the node is live; `link` projects without a reference, and `Link<Item>` is two
+        // optional pointers wide, forward first (`repr(C)`, and the size asserted in `new`), so
+        // reading it as two is a plain typed read between queue operations (rule 3).
+        unsafe { core::ptr::read(Item::link(pointer).as_ptr().cast()) }
+    }
+
+    /// Whether the node's link holds no pointer, forward or backward.
     fn link_is_clear(pointer: NonNull<Item>) -> bool {
-        // SAFETY: the node is live; `link` projects without a reference, and `Link<Item>` is one
-        // optional pointer wide (asserted in `new`), so reading it as one is a plain typed read
-        // between queue operations (rule 3).
-        unsafe {
-            let link = Item::link(pointer);
-            core::ptr::read(link.as_ptr().cast::<Option<NonNull<Item>>>()).is_none()
-        }
+        Self::pointers_of(pointer) == [None, None]
     }
 
     /// A token for a node the model says is on no queue, and the model's note that it is now on
@@ -310,13 +316,20 @@ impl Harness {
     }
 
     fn remove(&mut self, queue: u8, node: u8) {
+        let unchecked = node & 0x80 != 0;
         let (queue, node) = (queue_of(queue), usize::from(node) % NODES);
         let expected = self.model[queue]
             .iter()
             .position(|&id| id == node)
             .and_then(|index| self.model[queue].remove(index));
         let victim = self.arena[node];
-        let got = self.queues[queue].remove(victim).map(|t| self.receive(t));
+        let got = if unchecked && expected.is_some() {
+            // SAFETY: the model says `victim` is on this queue.
+            Some(unsafe { self.queues[queue].remove_unchecked(victim) })
+        } else {
+            self.queues[queue].remove(victim)
+        };
+        let got = got.map(|t| self.receive(t));
         assert_eq!(got, expected, "remove of node {node} from queue {queue}");
     }
 
@@ -451,8 +464,10 @@ impl Harness {
 
     /// The tail is where the next push lands. For each queue, if a node is on no queue, push it,
     /// require that the walk now ends with it and agrees with the model plus that node, then
-    /// remove it and require the queue to match the model again. This reads the tail pointer
-    /// through its effect, so a stale tail shows as a node linked after the wrong one.
+    /// remove it with `remove_unchecked` and require the queue to match the model again. This
+    /// reads the tail pointer through its effect, so a stale tail shows as a node linked after the
+    /// wrong one, and the removal reads the probe's backward pointer, so a stale one shows as a
+    /// queue that no longer matches its model.
     fn probe_tails(&mut self) {
         let Some(node) = (0..NODES).find(|&node| self.on[node].is_none()) else {
             return;
@@ -468,13 +483,13 @@ impl Harness {
                 &expected,
                 &format!("queue {index} after a probe push"),
             );
-            let token = self.queues[index].remove(self.arena[node]);
-            let token = token.expect("the probe node is the queue's tail, so remove finds it");
+            // SAFETY: the probe node was just pushed onto this queue, as its tail.
+            let token = unsafe { self.queues[index].remove_unchecked(self.arena[node]) };
             assert!(
                 Self::link_is_clear(token.as_non_null()),
                 "the probe node left queue {index} with a link set"
             );
-            // Cleared by `remove`: the node is no longer stranded, if it was.
+            // Cleared by `remove_unchecked`: the node is no longer stranded, if it was.
             self.stranded[node] = false;
         }
     }
@@ -483,10 +498,16 @@ impl Harness {
     pub fn check(&self) {
         for (index, (queue, model)) in self.queues.iter().zip(&self.model).enumerate() {
             check_queue(queue, model, &format!("queue {index}"));
-            if let Some(&last) = model.back() {
-                assert!(
-                    Self::link_is_clear(self.arena[last]),
-                    "the tail of queue {index} has a link set"
+            let at = |position: Option<usize>| {
+                position
+                    .and_then(|p| model.get(p))
+                    .map(|&id| self.arena[id])
+            };
+            for (position, &id) in model.iter().enumerate() {
+                assert_eq!(
+                    Self::pointers_of(self.arena[id]),
+                    [at(position.checked_add(1)), at(position.checked_sub(1))],
+                    "node {id} at position {position} of queue {index}: forward and backward pointers"
                 );
             }
         }

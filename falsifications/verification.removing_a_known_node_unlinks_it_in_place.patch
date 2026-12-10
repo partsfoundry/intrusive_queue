@@ -1,0 +1,23 @@
+Falsifies `intrusive_queue::verification::removing_a_known_node_unlinks_it_in_place`.
+
+The defect: `remove_unchecked` bridges the gap forward but not backward. It writes the node ahead
+of the victim to point past it, and leaves the node behind still naming the victim as the node
+ahead of it. The forward walk, the order and the count all stay right, so nothing that reads the
+queue front to back sees it; the next constant-time removal of that node behind follows the stale
+pointer into a node that has left the queue.
+
+Expected to fail: the harness's `assert_links_agree` check, `a backward pointer disagrees with
+the forward walk`, whenever the victim was not the tail.
+
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -688,7 +688,7 @@
+                 None => self.head = next,
+             }
+             match next {
+-                Some(next) => write_prev(next, prev),
++                Some(_) => {}
+                 None => self.tail = prev,
+             }
+             write_link(victim, None);

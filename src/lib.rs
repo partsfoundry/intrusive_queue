@@ -68,16 +68,27 @@ pub unsafe trait Node: Sized {
     unsafe fn link(this: NonNull<Self>) -> NonNull<Link<Self>>;
 }
 
-/// The queue link a [`Node`] carries: one pointer, to the node behind it, that only the queue
-/// reads or writes.
+/// The queue link a [`Node`] carries: two pointers, to the node behind it and the node ahead of
+/// it, that only the queue reads or writes.
 ///
-/// Its field is private and sits in an `UnsafeCell`, so a write to the link is not a write to the
+/// The pointer to the node ahead is what lets [`Queue::remove_unchecked`] unlink a node in
+/// constant time, as the BSD `TAILQ` entry's `tqe_prev` does. It names the node ahead and not, as
+/// `tqe_prev` does, the link that points at this node, because a `Queue` moves by value and a
+/// pointer into it would dangle; the head's pointer is `None`, as in the standard library's
+/// `LinkedList`.
+///
+/// Its fields are private and sit in `UnsafeCell`s, so a write to the link is not a write to the
 /// rest of the node, and no caller can write it by mistake. That is what would let a later release
 /// allow a shared reference to a queued node across a queue operation; this release does not, and
 /// rule 3 still forbids one (see [`Node`]). A node gets one from [`Link::new`] and otherwise
-/// leaves it alone. The link is one pointer wide.
+/// leaves it alone. The link is two pointers wide.
+// `repr(C)` fixes the order, the forward pointer first, so the crate's own differential harness
+// can check both through a raw pointer. The fields stay private, and the order is no promise to a
+// caller.
+#[repr(C)]
 pub struct Link<T> {
     next: UnsafeCell<Option<NonNull<T>>>,
+    prev: UnsafeCell<Option<NonNull<T>>>,
 }
 
 impl<T> Link<T> {
@@ -85,6 +96,7 @@ impl<T> Link<T> {
     pub const fn new() -> Self {
         Self {
             next: UnsafeCell::new(None),
+            prev: UnsafeCell::new(None),
         }
     }
 }
@@ -102,8 +114,8 @@ impl<T> core::fmt::Debug for Link<T> {
     }
 }
 
-// SAFETY: a link holds a pointer to another `T` and offers no access to it; only a queue reads or
-// writes it, under rule 3. Moving one moves that pointer, which is sound when `T` may move between
+// SAFETY: a link holds two pointers to other `T`s and offers no access to it; only a queue reads or
+// writes it, under rule 3. Moving one moves those pointers, which is sound when `T` may move between
 // threads, as for `LinkedList<T>`.
 unsafe impl<T: Send> Send for Link<T> {}
 
@@ -136,6 +148,29 @@ unsafe fn write_link<T: Node>(node: NonNull<T>, next: Option<NonNull<T>>) {
     unsafe { *UnsafeCell::raw_get(&raw mut (*T::link(node).as_ptr()).next) = next }
 }
 
+/// The node stored ahead of `node`, read through the node's projection: `None` for a queue's head
+/// and for a node on no queue.
+///
+/// # Safety
+///
+/// As for [`read_link`].
+#[inline(always)]
+unsafe fn read_prev<T: Node>(node: NonNull<T>) -> Option<NonNull<T>> {
+    // SAFETY: as in `read_link`, for the other field.
+    unsafe { *UnsafeCell::raw_get(&raw const (*T::link(node).as_ptr()).prev) }
+}
+
+/// Store `prev` as the node ahead of `node`, through the node's projection.
+///
+/// # Safety
+///
+/// As for [`write_link`].
+#[inline(always)]
+unsafe fn write_prev<T: Node>(node: NonNull<T>, prev: Option<NonNull<T>>) {
+    // SAFETY: as in `write_link`, for the other field.
+    unsafe { *UnsafeCell::raw_get(&raw mut (*T::link(node).as_ptr()).prev) = prev }
+}
+
 /// Proof that one node is on no queue, and the only thing a queue will take.
 ///
 /// Neither `Clone` nor `Copy`: [`Queue::push_back`] consumes it and [`Queue::pop_front`] hands it
@@ -159,7 +194,7 @@ impl<T> Unqueued<T> {
     ///   queue it is pushed onto, can still reach it (rule 2).
     /// - `node` is on no queue, and no other `Unqueued` for it exists. None may be minted while
     ///   this token exists or while a queue holds `node` through it (rule 1: this is what makes the
-    ///   token unique). Once a pop, [`Queue::remove`] or [`Queue::extract_if`] hands the token back
+    ///   token unique). Once a pop, a remove or [`Queue::extract_if`] hands the token back
     ///   and the caller drops it, `node` is on no queue and may be minted again, whether or not the
     ///   queue it left is still alive. So may a node stranded by a dropped queue.
     /// - While a queue holds `node`, nothing but the queue writes its link, and no reference to
@@ -374,7 +409,10 @@ impl<T: Node> Queue<T> {
         let node = node.0;
         // SAFETY: valid and on no queue, which is what `Unqueued::new`'s caller promised for this
         // token; and the token is consumed, so no other push can link this node until a pop.
-        unsafe { write_link(node, None) };
+        unsafe {
+            write_link(node, None);
+            write_prev(node, self.tail);
+        }
 
         match self.tail {
             // SAFETY: `tail` was pushed earlier with its token and not yet popped, so it is valid.
@@ -389,7 +427,7 @@ impl<T: Node> Queue<T> {
     }
 
     /// Move every node of `other` to the back of this queue, keeping their order, and leave
-    /// `other` empty. O(1): it writes the one link that joins the two, whatever their lengths.
+    /// `other` empty. O(1): it writes the two pointers that join the two, whatever their lengths.
     ///
     /// # Examples
     ///
@@ -426,6 +464,9 @@ impl<T: Node> Queue<T> {
         let Some(other_head) = other.head else {
             return;
         };
+        // SAFETY: `other_head` is on `other`, so it is valid (rule 2), and we are the only
+        // accessor (rule 3).
+        unsafe { write_prev(other_head, self.tail) };
         match self.tail {
             // SAFETY: `tail` was pushed with its token and not yet popped, so it is valid, and we
             // are the only accessor (rule 3).
@@ -450,10 +491,12 @@ impl<T: Node> Queue<T> {
         // (rule 2, the token's minting contract); we are the only accessor (rule 3).
         unsafe {
             self.head = read_link(node);
-            if self.head.is_none() {
-                self.tail = None;
+            match self.head {
+                Some(head) => write_prev(head, None),
+                None => self.tail = None,
             }
             write_link(node, None);
+            write_prev(node, None);
         }
         // Wrapping: `head` was `Some`, so `len >= 1`. The Kani proof below holds `len` to the
         // model's count after every step, so a wrapped decrement would fail it.
@@ -464,9 +507,11 @@ impl<T: Node> Queue<T> {
     /// Take `victim` out of the queue wherever it stands, with its token, or `None` if the queue
     /// does not hold it. The nodes around it keep their order.
     ///
-    /// O(n) from the head: the walk reads each node's link until it meets `victim`, then writes
-    /// the one link that bridges the gap. `victim` is only compared, never read, unless the queue
-    /// holds it, so any pointer is safe to pass.
+    /// O(n) from the head: the walk reads each node's link until it meets `victim`, which is what
+    /// lets it refuse a node the queue does not hold, then unlinks it as
+    /// [`remove_unchecked`](Queue::remove_unchecked) does. `victim` is only compared, never read,
+    /// unless the queue holds it, so any pointer is safe to pass. A caller that knows `victim` is
+    /// on this queue skips the walk with `remove_unchecked`.
     ///
     /// # Examples
     ///
@@ -497,15 +542,12 @@ impl<T: Node> Queue<T> {
     /// # Ok::<(), &str>(())
     /// ```
     pub fn remove(&mut self, victim: NonNull<T>) -> Option<Unqueued<T>> {
-        let mut previous = None;
         let mut cursor = self.head;
         while let Some(node) = cursor {
             if node == victim {
-                // SAFETY: `node` is on this queue, reached from the head, and `previous` is the
-                // node the walk passed just before it.
-                return Some(unsafe { self.unlink(previous, node) });
+                // SAFETY: `node` is on this queue: the walk reached it from the head.
+                return Some(unsafe { self.remove_unchecked(node) });
             }
-            previous = Some(node);
             // SAFETY: every node between head and tail was pushed with a token and is still valid
             // (rule 2); we are the only accessor (rule 3).
             cursor = unsafe { read_link(node) };
@@ -555,46 +597,106 @@ impl<T: Node> Queue<T> {
     /// ```
     pub fn extract_if(&mut self, mut filter: impl FnMut(NonNull<T>) -> bool) -> Queue<T> {
         let mut extracted = Queue::new();
-        let mut previous = None;
         let mut cursor = self.head;
         while let Some(node) = cursor {
             // SAFETY: as in `remove`. The link is read before `node` can leave, because leaving
             // clears it.
             cursor = unsafe { read_link(node) };
             if filter(node) {
-                // SAFETY: `node` is on this queue, and `previous` is the last node the walk kept,
-                // which is the node just before it.
-                extracted.push_back(unsafe { self.unlink(previous, node) });
-            } else {
-                previous = Some(node);
+                // SAFETY: `node` is on this queue: the walk reached it from the head, and the
+                // filter, which may not write a link (rule 3), has not taken it off.
+                extracted.push_back(unsafe { self.remove_unchecked(node) });
             }
         }
         extracted
     }
 
-    /// Unlink `node` and hand back its token, with its link cleared as a pop clears it.
+    /// Take `victim`, which the caller promises is on this queue, out of it in constant time, and
+    /// hand back its token. The nodes around it keep their order, and its link is cleared as a pop
+    /// clears it.
+    ///
+    /// O(1): it reads `victim`'s two pointers and writes the two that bridge the gap, as the BSD
+    /// `TAILQ_REMOVE` does, whatever the queue's length and wherever `victim` stands. The checked
+    /// [`remove`](Queue::remove) walks from the head instead, and is the one to use for a pointer
+    /// the caller cannot vouch for.
+    ///
+    /// Builds with debug assertions check, in constant time, that the nodes on either side of
+    /// `victim` point back at it, as FreeBSD's `QMD_TAILQ_CHECK_NEXT` and `QMD_TAILQ_CHECK_PREV`
+    /// do. That catches a node on no queue or at an end of another queue, but not every breach of
+    /// the contract below: a node in the middle of another queue passes it.
     ///
     /// # Safety
     ///
-    /// `node` is on this queue, and `previous` is the node just before it, or `None` when `node`
-    /// is the head.
-    unsafe fn unlink(&mut self, previous: Option<NonNull<T>>, node: NonNull<T>) -> Unqueued<T> {
-        // SAFETY: both are on this queue (the caller's promise), so both are valid (rule 2), and
-        // we are the only accessor (rule 3).
+    /// `victim` is on this queue now: [`iter`](Queue::iter) would yield it. It was pushed here, or
+    /// moved here by [`append`](Queue::append), and no pop, remove or `extract_if` has taken it off
+    /// since. A node on no queue, or on another queue, breaks both queues' structure, and the
+    /// queue's later use of them is undefined behavior. Rules 2 and 3 hold as for every queue
+    /// operation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use core::ptr::NonNull;
+    /// # use intrusive_queue::{Link, Node, Queue, Unqueued};
+    /// # struct Thread { link: Link<Thread> }
+    /// # // SAFETY: a projection to the link field, which is the whole of the `Node` contract.
+    /// # unsafe impl Node for Thread {
+    /// #     unsafe fn link(this: NonNull<Self>) -> NonNull<Link<Self>> {
+    /// #         // SAFETY: `this` is a live node (the caller's promise); this projects to its field.
+    /// #         unsafe { NonNull::new_unchecked(&raw mut (*this.as_ptr()).link) }
+    /// #     }
+    /// # }
+    /// let a = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
+    /// let b = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
+    /// let c = NonNull::new(Box::into_raw(Box::new(Thread { link: Link::new() }))).ok_or("null box")?;
+    /// // SAFETY: live boxed nodes on no queue, minted from their owning pointers, freed below.
+    /// let mut receivers: Queue<Thread> = unsafe { [a, b, c].map(|t| Unqueued::new(t)) }.into_iter().collect();
+    ///
+    /// // The caller recorded that `b` waits on this queue, so it skips the walk.
+    /// // SAFETY: `b` was pushed onto `receivers` above and nothing has taken it off.
+    /// let token = unsafe { receivers.remove_unchecked(b) };
+    /// assert!(token == b);
+    /// assert!(receivers.pop_front().is_some_and(|token| token == a));
+    /// assert!(receivers.pop_front().is_some_and(|token| token == c));
+    /// // SAFETY: all three came from `Box::into_raw`, and the queue is empty.
+    /// unsafe { [a, b, c].map(|t| drop(Box::from_raw(t.as_ptr()))) };
+    /// # Ok::<(), &str>(())
+    /// ```
+    #[doc(alias = "TAILQ_REMOVE")]
+    pub unsafe fn remove_unchecked(&mut self, victim: NonNull<T>) -> Unqueued<T> {
+        // SAFETY: `victim` is on this queue (the caller's promise), so it and the nodes on either
+        // side of it are valid (rule 2), and we are the only accessor (rule 3).
         unsafe {
-            let next = read_link(node);
-            match previous {
-                Some(previous) => write_link(previous, next),
+            let next = read_link(victim);
+            let prev = read_prev(victim);
+            debug_assert!(
+                match prev {
+                    Some(prev) => read_link(prev) == Some(victim),
+                    None => self.head == Some(victim),
+                },
+                "remove_unchecked: the node ahead of the victim does not point at it"
+            );
+            debug_assert!(
+                match next {
+                    Some(next) => read_prev(next) == Some(victim),
+                    None => self.tail == Some(victim),
+                },
+                "remove_unchecked: the node behind the victim does not point back at it"
+            );
+            match prev {
+                Some(prev) => write_link(prev, next),
                 None => self.head = next,
             }
-            if next.is_none() {
-                self.tail = previous;
+            match next {
+                Some(next) => write_prev(next, prev),
+                None => self.tail = prev,
             }
-            write_link(node, None);
+            write_link(victim, None);
+            write_prev(victim, None);
         }
-        // Wrapping: `node` was on the queue, so `len >= 1`, as in `pop_front`.
+        // Wrapping: `victim` was on the queue, so `len >= 1`, as in `pop_front`.
         self.len = self.len.wrapping_sub(1);
-        Unqueued(node)
+        Unqueued(victim)
     }
 
     /// The queued nodes, oldest first, as pointers. The walk reads each node's link and nothing
@@ -750,7 +852,7 @@ impl<'a, T: Node> IntoIterator for &'a Queue<T> {
 /// The one test node the host tests and the proof harnesses share.
 #[cfg(any(test, kani))]
 mod test_support {
-    use super::{Link, Node, NonNull};
+    use super::{Link, Node, NonNull, Queue, read_link, read_prev};
 
     /// A node whose `tag` says which one it is.
     pub(crate) struct N {
@@ -777,6 +879,46 @@ mod test_support {
             unsafe { NonNull::new_unchecked(&raw mut (*this.as_ptr()).link) }
         }
     }
+
+    /// The link invariant: walking forward from the head, each node's backward pointer names the
+    /// node the walk passed just before it (`None` at the head), the walk ends at the tail, and it
+    /// meets exactly `len` nodes. The walk stops after `len` nodes, so a cycle fails it rather
+    /// than hanging.
+    pub(crate) fn assert_links_agree<T: Node>(q: &Queue<T>) {
+        let mut previous = None;
+        let mut cursor = q.head;
+        let mut met = 0;
+        while let Some(node) = cursor {
+            assert!(
+                met < q.len,
+                "the forward walk meets more nodes than the count"
+            );
+            // SAFETY: every node between head and tail is valid (rule 2), and the shared borrow
+            // stops any write during the walk.
+            let (back, next) = unsafe { (read_prev(node), read_link(node)) };
+            assert!(
+                back == previous,
+                "a backward pointer disagrees with the forward walk"
+            );
+            previous = Some(node);
+            cursor = next;
+            met += 1;
+        }
+        assert!(
+            q.tail == previous,
+            "the tail is not the last node the walk meets"
+        );
+        assert!(
+            met == q.len,
+            "the forward walk meets fewer nodes than the count"
+        );
+    }
+
+    /// Whether `node`'s link holds neither pointer, as a node that left a queue must.
+    pub(crate) fn link_is_clear<T: Node>(node: NonNull<T>) -> bool {
+        // SAFETY: the callers pass only live nodes, between queue operations (rule 3).
+        unsafe { read_link(node).is_none() && read_prev(node).is_none() }
+    }
 }
 
 /// Machine-checked proofs. The harness drives the real `Queue` with a symbolic operation sequence
@@ -784,7 +926,7 @@ mod test_support {
 /// up to the bound, the regrowth-from-empty transitions included.
 #[cfg(kani)]
 mod verification {
-    use super::test_support::N;
+    use super::test_support::{N, assert_links_agree, link_is_clear};
     use super::*;
 
     /// Falsification: replayable `falsifications/verification.any_push_pop_interleaving_is_first_in_first_out_and_lossless.patch`
@@ -848,6 +990,7 @@ mod verification {
             }
             assert_eq!(q.len(), m_tail - m_head);
             assert_eq!(q.is_empty(), m_head == m_tail);
+            assert_links_agree(&q);
         }
     }
 
@@ -873,6 +1016,8 @@ mod verification {
         };
         // SAFETY: pop returns only nodes we pushed, all still valid.
         assert!(unsafe { read_link(token.as_non_null()) }.is_none());
+        assert!(link_is_clear(token.as_non_null()));
+        assert_links_agree(&q);
     }
 
     /// Four nodes for the removal harnesses, the last never queued before the call under proof.
@@ -910,6 +1055,7 @@ mod verification {
             assert!(unsafe { read_link(token.as_non_null()) }.is_none());
         }
         assert_eq!(q.len(), count - usize::from(was_queued));
+        assert_links_agree(&q);
         // SAFETY: node 3 was never pushed and has no token yet.
         q.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(3))) });
         for expect in (0..count).filter(|&i| i != victim).chain([3]) {
@@ -918,6 +1064,58 @@ mod verification {
             };
             // SAFETY: pop returns only nodes we pushed, all still valid.
             assert_eq!(unsafe { (*token.as_ptr()).tag }, expect);
+        }
+        assert!(q.is_empty());
+    }
+
+    /// Falsification: replayable `falsifications/verification.removing_a_known_node_unlinks_it_in_place.patch`
+    /// `remove_unchecked` of any node on a queue of up to three, which has itself been drained and
+    /// refilled or not, takes out exactly that node with both its pointers clear, keeps the
+    /// forward and backward links agreeing, keeps the rest in order, and leaves the tail right: a
+    /// node pushed after the removal comes out last.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn removing_a_known_node_unlinks_it_in_place() {
+        let mut nodes = four_nodes();
+        let base = (&raw mut nodes).cast::<N>();
+        let mut q: Queue<N> = Queue::new();
+        let count: usize = kani::any();
+        kani::assume((1..=3).contains(&count));
+        // A pop and a push of the head first, or not: the head's backward pointer must be cleared
+        // when it becomes the head by a pop, not only when it is pushed onto an empty queue.
+        let rotate: bool = kani::any();
+        for i in 0..count {
+            // SAFETY: a distinct live element of a local declared before `q`, on no queue, minted
+            // once from the array's own pointer, and the harness is the only accessor.
+            q.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(i))) });
+        }
+        if rotate {
+            let Some(token) = q.pop_front() else {
+                panic!("lost a node")
+            };
+            q.push_back(token);
+        }
+        let order = |i: usize| if rotate { (i + 1) % count } else { i };
+        let at: usize = kani::any();
+        kani::assume(at < count);
+        let victim = order(at);
+        // SAFETY: `victim` is an element of the array that the queue holds now.
+        let token = unsafe { q.remove_unchecked(NonNull::new_unchecked(base.add(victim))) };
+        // SAFETY: a node of the array, just taken off the queue.
+        assert!(token.as_ptr() == unsafe { base.add(victim) });
+        assert!(link_is_clear(token.as_non_null()));
+        assert_eq!(q.len(), count - 1);
+        assert_links_agree(&q);
+        // SAFETY: node 3 was never pushed and has no token yet.
+        q.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(3))) });
+        assert_links_agree(&q);
+        for expect in (0..count).filter(|&i| i != at).map(order).chain([3]) {
+            let Some(token) = q.pop_front() else {
+                panic!("lost a node")
+            };
+            // SAFETY: pop returns only nodes we pushed, all still valid.
+            assert_eq!(unsafe { (*token.as_ptr()).tag }, expect);
+            assert!(link_is_clear(token.as_non_null()));
         }
         assert!(q.is_empty());
     }
@@ -945,6 +1143,7 @@ mod verification {
             r.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(i))) });
         }
         q.append(&mut r);
+        assert_links_agree(&q);
         assert_eq!((q.len(), r.len()), (in_q + in_r, 0));
         assert!(r.is_empty() && r.front().is_none());
         let onto_r: bool = kani::any();
@@ -995,6 +1194,8 @@ mod verification {
         let taken = picked.iter().filter(|&&p| p).count();
         assert_eq!(extracted.len(), taken);
         assert_eq!(q.len(), count - taken);
+        assert_links_agree(&q);
+        assert_links_agree(&extracted);
         let target = if kani::any() { &mut q } else { &mut extracted };
         // SAFETY: node 3 was never pushed and has no token yet.
         target.push_back(unsafe { Unqueued::new(NonNull::new_unchecked(base.add(3))) });
@@ -1335,6 +1536,112 @@ mod tests {
             let expect: Vec<usize> = (0..3).filter(|&i| i != victim).chain([4]).collect();
             assert_eq!(drain(&mut q), expect);
         }
+    }
+
+    /// `remove_unchecked` takes the head, a middle node and the tail, of a queue drained and
+    /// refilled or not, with both pointers clear, and leaves the links agreeing and the tail
+    /// right, so a later push comes out last.
+    #[test]
+    fn remove_unchecked_takes_any_node_and_keeps_the_links() {
+        use super::test_support::{assert_links_agree, link_is_clear};
+        for rotate in [false, true] {
+            for victim in 0..3 {
+                let mut nodes: Vec<Owned> = (0..5).map(node).collect();
+                let pointers: Vec<NonNull<N>> = nodes.iter().map(|n| n.0).collect();
+                let mut q: Queue<N> = Queue::new();
+                for n in &mut nodes[..3] {
+                    q.push_back(token(n));
+                }
+                if rotate {
+                    let first = q.pop_front().unwrap();
+                    q.push_back(first);
+                }
+                // SAFETY: every one of the first three nodes is on `q`.
+                let t = unsafe { q.remove_unchecked(pointers[victim]) };
+                assert!(t == pointers[victim]);
+                assert!(link_is_clear(t.as_non_null()));
+                assert_eq!(q.len(), 2);
+                assert_links_agree(&q);
+                q.push_back(token(&mut nodes[4]));
+                assert_links_agree(&q);
+                let before: Vec<usize> = if rotate { vec![1, 2, 0] } else { vec![0, 1, 2] };
+                let expect: Vec<usize> = before
+                    .into_iter()
+                    .filter(|&i| i != victim)
+                    .chain([4])
+                    .collect();
+                assert_eq!(drain(&mut q), expect);
+                // The node taken out can go back with the token it was handed.
+                q.push_back(t);
+                assert_eq!(drain(&mut q), vec![victim]);
+            }
+        }
+    }
+
+    /// The link is two pointers and no more: the backward pointer is the whole of its cost.
+    #[test]
+    fn a_link_is_two_pointers_wide() {
+        assert_eq!(
+            core::mem::size_of::<Link<N>>(),
+            2 * core::mem::size_of::<NonNull<N>>()
+        );
+    }
+
+    /// **`remove_unchecked` does not walk.** A node whose `link` counts its own calls shows how
+    /// many links an operation reaches: removing the tail of a queue of a thousand reaches the
+    /// same handful as removing it from a queue of two, while the checked `remove` reaches every
+    /// node ahead of it. The counter is the one addition to the projection the `Node` contract
+    /// allows nothing else in; it touches no node and no link.
+    #[test]
+    fn remove_unchecked_reaches_a_fixed_number_of_links() {
+        use std::cell::Cell;
+        std::thread_local! {
+            static PROJECTIONS: Cell<usize> = const { Cell::new(0) };
+        }
+        struct Counted {
+            link: Link<Counted>,
+        }
+        // SAFETY: `link` projects to the `link` field by `&raw mut` and forms no reference; the
+        // counter it bumps is a thread-local, not part of the node.
+        unsafe impl Node for Counted {
+            unsafe fn link(this: NonNull<Self>) -> NonNull<Link<Self>> {
+                PROJECTIONS.with(|count| count.set(count.get() + 1));
+                // SAFETY: `this` is a live node (the caller's promise), and a field of a non-null
+                // pointer to a live value is non-null.
+                unsafe { NonNull::new_unchecked(&raw mut (*this.as_ptr()).link) }
+            }
+        }
+        let projections = |length: usize, checked: bool| -> usize {
+            let nodes: Vec<NonNull<Counted>> = (0..length)
+                .map(|_| {
+                    NonNull::new(Box::into_raw(Box::new(Counted { link: Link::new() }))).unwrap()
+                })
+                .collect();
+            // SAFETY: live boxed nodes on no queue, minted once from their owning pointers, and
+            // freed below once the queue is empty.
+            let mut q: Queue<Counted> =
+                nodes.iter().map(|&n| unsafe { Unqueued::new(n) }).collect();
+            let tail = nodes[length - 1];
+            PROJECTIONS.with(|count| count.set(0));
+            let token = if checked {
+                q.remove(tail).unwrap()
+            } else {
+                // SAFETY: `tail` is the last node pushed onto `q`.
+                unsafe { q.remove_unchecked(tail) }
+            };
+            let reached = PROJECTIONS.with(Cell::get);
+            drop(token);
+            while q.pop_front().is_some() {}
+            for n in nodes {
+                // SAFETY: each came from `Box::into_raw` above, and the queue is empty.
+                drop(unsafe { Box::from_raw(n.as_ptr()) });
+            }
+            reached
+        };
+        let short = projections(2, false);
+        assert_eq!(projections(1000, false), short);
+        assert!(short <= 8, "remove_unchecked reached {short} links");
+        assert!(projections(1000, true) >= 999);
     }
 
     /// `remove` on an empty queue finds nothing.

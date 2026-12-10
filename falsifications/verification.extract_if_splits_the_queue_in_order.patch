@@ -11,17 +11,15 @@ the filter picks a node that has another node behind it.
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -560,7 +560,6 @@
+@@ -601,12 +601,12 @@
          while let Some(node) = cursor {
              // SAFETY: as in `remove`. The link is read before `node` can leave, because leaving
              // clears it.
 -            cursor = unsafe { read_link(node) };
              if filter(node) {
-                 // SAFETY: `node` is on this queue, and `previous` is the last node the walk kept,
-                 // which is the node just before it.
-@@ -568,6 +567,7 @@
-             } else {
-                 previous = Some(node);
+                 // SAFETY: `node` is on this queue: the walk reached it from the head, and the
+                 // filter, which may not write a link (rule 3), has not taken it off.
+                 extracted.push_back(unsafe { self.remove_unchecked(node) });
              }
 +            cursor = unsafe { read_link(node) };
          }
