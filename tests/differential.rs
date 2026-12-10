@@ -7,7 +7,8 @@ mod harness;
 
 use harness::{Harness, Operation, Rule};
 
-/// The same walk the fuzz seeds take: fill, pop, remove, join, extract, drain and refill.
+/// The same walk the fuzz seeds take: fill, pop, remove, join, extract, drain and refill, with one
+/// removal by the constant-time path.
 #[test]
 fn a_fixed_sequence_agrees_with_the_model() {
     let push = |queue, node| Operation::PushBack { queue, node };
@@ -22,6 +23,12 @@ fn a_fixed_sequence_agrees_with_the_model() {
         Operation::Remove { queue: 0, node: 1 }, // now on no queue
         Operation::Remove { queue: 0, node: 3 }, // on the other queue
         Operation::RemoveForeign { queue: 1 },
+        // 132 is node 0 with the high bit set: on queue 0, so the constant-time removal.
+        Operation::Remove {
+            queue: 0,
+            node: 132,
+        },
+        push(0, 0),
         Operation::Append { into: 0, from: 1 },
         Operation::Append { into: 2, from: 1 }, // an empty source
         Operation::ExtractIf {

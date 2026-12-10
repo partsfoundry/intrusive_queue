@@ -5,22 +5,22 @@ tidying, because `head` is what `is_empty` and `pop_front` consult and it is alr
 nothing goes wrong until the queue is emptied and then pushed to again, which no single-push
 test does.
 
-Expected to fail: the harness's `assert_eq!(q.is_empty(), m_head == m_tail)`, on the sequence
-push, pop, push. The stale tail takes the `Some` arm of the push, so the new node is linked
-behind a node that has already left the queue and `head` stays `None`: the queue reports itself
-empty while holding a node, and that node is lost. In a scheduler, that node is a runnable
-thread that never runs again.
+Expected to fail: the harness's check of the ends after the pop that empties the queue,
+`the head, the tail and the count disagree about emptiness`, on the sequence push, pop. Without that check the
+harness still fails one push later: the stale tail takes the `Some` arm of the push, so the new
+node is linked behind a node that has already left the queue and `head` stays `None`, and the
+queue reports itself empty while holding a node, which is lost. In a scheduler, that node is a
+runnable thread that never runs again.
 
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -450,9 +450,6 @@
-         // (rule 2, the token's minting contract); we are the only accessor (rule 3).
-         unsafe {
+@@ -493,7 +493,7 @@
              self.head = read_link(node);
--            if self.head.is_none() {
--                self.tail = None;
--            }
+             match self.head {
+                 Some(head) => write_prev(head, None),
+-                None => self.tail = None,
++                None => {}
+             }
              write_link(node, None);
-         }
-         // Wrapping: `head` was `Some`, so `len >= 1`. The Kani proof below holds `len` to the
+             write_prev(node, None);
