@@ -247,6 +247,36 @@ not four: under Miri, rustdoc counts the `compile_fail` doctests with the others
   behavior at the queue's next touch of it.
 - The proofs stop at six steps over three nodes.
 
+## How it differs from intrusive-collections
+
+Read on 2026-12-15, against the version named here.
+
+`intrusive-collections` 0.10.3 is the crate most people mean by an intrusive collection. It
+carries a doubly linked list, a singly linked list, an exclusive-or linked list and a red-black
+tree. Each node's link is a field of the crate's own link type, which an adapter the
+`intrusive_adapter!` macro generates connects to the object. With `Box`, `Rc` or `Arc` it owns the
+objects it holds, and dropping the collection drops what remains; a borrow or `UnsafeRef` pointer
+makes it non-owning instead. Its API is safe, with `Cursor` and `CursorMut` for moving and changing
+entries during a walk, and one object can sit in several collections at once when it carries a link
+for each. Its default feature needs `alloc`. For a program with an allocator that wants a safe,
+general library of intrusive containers, it is the better choice.
+
+This crate is one container, the first in, first out queue. It owns nothing: an owner such as a
+scheduler table keeps every node alive, and the queue is two pointers and a count. A node enters
+through an `Unqueued` token that one `unsafe` call mints, and the token is neither `Clone` nor
+`Copy`, so a second push of the same node fails to compile. `push_back` and `pop_front` take and
+return that token and cannot allocate or fail. `remove` and `extract_if` take a node out from
+anywhere; `remove` walks from the head, while `remove_unchecked` is constant time for a node the
+caller vouches for. It has no cursor, no tree, no second link type and no way for one node to wait
+on two queues at once. It requires `unsafe` from the caller at the mint, where
+`intrusive-collections` offers a safe API.
+
+Where this crate fits: a kernel or firmware queue whose nodes a table owns, a build with no
+allocator, and a caller who wants a proof of the list logic rather than a mature general library.
+The six Kani harnesses and their falsification patches are the part `intrusive-collections` does
+not offer. The versions are the ones read, on the dates in
+[docs/compared-crates.toml](https://github.com/partsfoundry/intrusive_queue/blob/main/docs/compared-crates.toml).
+
 ## Minimum Rust version
 
 Rust 1.85, the first release with edition 2024. To check it, install the toolchain and its
