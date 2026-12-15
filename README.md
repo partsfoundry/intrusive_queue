@@ -253,8 +253,8 @@ Read on 2026-12-15, against the version named here.
 
 `intrusive-collections` 0.10.3 is the crate most people mean by an intrusive collection. It
 carries a doubly linked list, a singly linked list, an exclusive-or linked list and a red-black
-tree. Each node's link is a field of the crate's own link type, which an adapter the
-`intrusive_adapter!` macro generates connects to the object. With `Box`, `Rc` or `Arc` it owns the
+tree. Each node's link is a field of the crate's own link type. The `intrusive_adapter!` macro
+generates an adapter that connects that field to the object. With `Box`, `Rc` or `Arc` it owns the
 objects it holds, and dropping the collection drops what remains; a borrow or `UnsafeRef` pointer
 makes it non-owning instead. Its API is safe, with `Cursor` and `CursorMut` for moving and changing
 entries during a walk, and one object can sit in several collections at once when it carries a link
