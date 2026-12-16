@@ -9,10 +9,12 @@ queues walk the same nodes.
 Expected to fail: the harness's assertion that the second queue is empty after the append,
 whenever it held a node.
 
+Region: 1 src/lib.rs Queue::append sha256:5e8a8343e079866b0eaa1a8db901860d8b01222f58b4807eafb81f270e78edb4
+
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -436,8 +436,6 @@
+@@ -477,8 +477,6 @@
          // Wrapping: the two counts are of distinct live nodes, so their sum is a count of distinct
          // live nodes too, which never reaches `usize::MAX`, as in `push_back`.
          self.len = self.len.wrapping_add(other.len);
