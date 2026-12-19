@@ -1366,17 +1366,17 @@ mod tests {
     fn tokens_compare_each_way_and_a_queue_prints_its_ends() {
         let (mut a, mut b) = (node(1), node(2));
         let (pointer_a, pointer_b) = (a.0, b.0);
-        let (first, second) = (token(&mut a), token(&mut b));
-        assert!(first == first && first != second);
-        assert!(pointer_a == first && !(pointer_a == second) && pointer_b == second);
+        let (token_a, token_b) = (token(&mut a), token(&mut b));
+        assert!(token_a == token_a && token_a != token_b);
+        assert!(pointer_a == token_a && !(pointer_a == token_b) && pointer_b == token_b);
         let mut q: Queue<N> = Queue::new();
         assert_eq!(format!("{q:?}"), "Queue { head: None, tail: None, len: 0 }");
-        q.push_back(first);
+        q.push_back(token_a);
         assert_eq!(
             format!("{q:?}"),
             format!("Queue {{ head: Some({pointer_a:?}), tail: Some({pointer_a:?}), len: 1 }}")
         );
-        q.push_back(second);
+        q.push_back(token_b);
     }
 
     /// A walk yields the queued nodes oldest first and changes nothing: an empty queue yields

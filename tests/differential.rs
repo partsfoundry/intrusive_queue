@@ -187,16 +187,16 @@ fn pseudo_random_sequences_agree_with_the_model_first_seed() {
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_second_seed() {
+fn pseudo_random_sequences_agree_with_the_model_seed_1() {
     random_sequences(0xd1b5_4a32_d192_ed03);
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_third_seed() {
+fn pseudo_random_sequences_agree_with_the_model_seed_2() {
     random_sequences(0x8cb9_2ba7_2f3d_8dd7);
 }
 
 #[test]
-fn pseudo_random_sequences_agree_with_the_model_fourth_seed() {
+fn pseudo_random_sequences_agree_with_the_model_seed_3() {
     random_sequences(0x1234_5678_9abc_def1);
 }
