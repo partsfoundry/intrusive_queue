@@ -20,7 +20,7 @@ red.
 The crate is not on crates.io. Add it from its pre-release tag:
 
 ```toml
-intrusive_queue = { git = "https://github.com/partsfoundry/intrusive_queue", tag = "v0.1.0-pre.1" }
+intrusive_queue = { git = "https://github.com/partsfoundry/intrusive_queue", tag = "v0.1.0-pre.2" }
 ```
 
 Then, a run queue: threads leave in the order they arrived.
